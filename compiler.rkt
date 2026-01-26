@@ -74,7 +74,6 @@
   (match p
     [(Program info e) (Program info ((uniquify-exp '()) e))]))
 
-
 (define (atomic? e)
   (match e
     [(Int _) #t]
