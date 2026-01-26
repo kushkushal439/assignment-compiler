@@ -119,13 +119,109 @@
    (match p
     [(Program info e) (Program info (rco_exp e))]))
 
-;; explicate-control : Lvar^mon -> Cvar
+(define (explicate_tail e)
+  (match e
+    [(Var x) (Return (Var x))]
+    [(Int n) (Return (Int n))]
+    [(Let x rhs body)
+     (explicate_assign rhs x
+                       (explicate_tail body))]
+    [(Prim op es) (Return (Prim op es))]
+    [else #f]))
+
+(define (explicate_assign e x cont)
+  (match e
+    [(Var y) (Seq (Assign (Var x) (Var y)) cont)]
+    [(Int n) (Seq (Assign (Var x) (Int n)) cont)]
+
+    [(Let y rhs body) (explicate_assign rhs y
+                                        (explicate_assign body x cont))]
+    [(Prim op es) (Seq (Assign (Var x) (Prim op es)) cont)]
+    [else #f]))
+
 (define (explicate-control p)
-  (error "TODO: code goes here (explicate-control)"))
+  (match p
+    [(Program info e)
+     (CProgram info `((start . ,(explicate_tail e))))]))
+
+(define (var-name-of a)
+  (match a
+    [(Var y) y]
+    [else #f]))
+
+(define (select-arg e)
+  (match e
+    [(Int n) (Imm n)]
+    [(Var x) (Var x)]
+    [else (error "select-arg: non-atomic" e)]))
+
+(define (select-stmt s)
+  (match s
+    [(Assign (Var x) (Prim '+ (list a1 a2)))
+     (cond
+       [(and (var-name-of a1) (eq? (var-name-of a1) x))
+        (list (Instr 'addq (list (select-arg a2) (Var x))))]
+       
+       [(and (var-name-of a2) (eq? (var-name-of a2) x))
+        (list (Instr 'addq (list (select-arg a1) (Var x))))]
+       
+       [else
+        (list (Instr 'movq (list (select-arg a1) (Var x)))
+              (Instr 'addq (list (select-arg a2) (Var x))))])]
+
+    [(Assign (Var x) (Prim '- (list a)))
+     (list (Instr 'movq (list (select-arg a) (Var x)))
+           (Instr 'negq (list (Var x))))]
+
+    [(Assign (Var x) (Prim 'read '()))
+     (list (Callq 'read_int 0)
+           (Instr 'movq (list (Reg 'rax) (Var x))))]
+
+    [(Assign (Var x) e)
+     (list (Instr 'movq (list (select-arg e) (Var x))))]))
+
+(define (select-tail t)
+  (match t
+    ;; Return of atomic values
+    [(Return (Var x))
+     (list (Instr 'movq (list (Var x) (Reg 'rax)))
+       (Jmp 'conclusion))]
+    [(Return (Int n))
+     (list (Instr 'movq (list (Imm n) (Reg 'rax)))
+       (Jmp 'conclusion))]
+
+    ;; other stuff, same as before but rax reg.
+    [(Return (Prim '+ (list a1 a2)))
+     (list (Instr 'movq (list (select-arg a1) (Reg 'rax)))
+       (Instr 'addq (list (select-arg a2) (Reg 'rax)))
+       (Jmp 'conclusion))]
+    [(Return (Prim '- (list a)))
+     (list (Instr 'movq (list (select-arg a) (Reg 'rax)))
+       (Instr 'negq (list (Reg 'rax)))
+       (Jmp 'conclusion))]
+    [(Return (Prim '- (list a1 a2)))
+     (list (Instr 'movq (list (select-arg a1) (Reg 'rax)))
+       (Instr 'subq (list (select-arg a2) (Reg 'rax)))
+       (Jmp 'conclusion))]
+    [(Return (Prim 'read '()))
+     (list (Callq 'read_int 0)
+       (Jmp 'conclusion))]
+    ;; Sequence
+    [(Seq s t)
+     (append (select-stmt s)
+     (select-tail t))]))
+
 
 ;; select-instructions : Cvar -> x86var
 (define (select-instructions p)
-  (error "TODO: code goes here (select-instructions)"))
+  (match p
+    [(CProgram info blocks)
+     (define tail (dict-ref blocks 'start))
+     (X86Program info
+       (list
+        (cons 'start
+              (Block '() (select-tail tail)))))]))
+
 
 ;; assign-homes : x86var -> x86var
 (define (assign-homes p)
@@ -147,8 +243,8 @@
      ;; Uncomment the following passes as you finish them.
      ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
      ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
-     ;; ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
-     ;; ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
+     ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
+     ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
      ;; ("assign homes" ,assign-homes ,interp-x86-0)
      ;; ("patch instructions" ,patch-instructions ,interp-x86-0)
      ;; ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
