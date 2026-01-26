@@ -112,8 +112,6 @@
                    (cons a atoms)
                    (append bindings bs)))))]))
 
-  
-
 ;; remove-complex-opera* : Lvar -> Lvar^mon
 (define (remove-complex-opera* p)
   ;;(error "TODO: code goes here (remove-complex-opera*)"))
@@ -135,7 +133,6 @@
   (match e
     [(Var y) (Seq (Assign (Var x) (Var y)) cont)]
     [(Int n) (Seq (Assign (Var x) (Int n)) cont)]
-
     [(Let y rhs body) (explicate_assign rhs y
                                         (explicate_assign body x cont))]
     [(Prim op es) (Seq (Assign (Var x) (Prim op es)) cont)]
