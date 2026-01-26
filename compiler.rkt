@@ -116,6 +116,7 @@
 ;; remove-complex-opera* : Lvar -> Lvar^mon
 (define (remove-complex-opera* p)
   ;;(error "TODO: code goes here (remove-complex-opera*)"))
+  ;; tests in var_test_4.rkt to var_test_8.rkt
    (match p
     [(Program info e) (Program info (rco_exp e))]))
 
@@ -140,6 +141,7 @@
     [else #f]))
 
 (define (explicate-control p)
+  ;; tests in var_test_9.rkt to var_test_11.rkt
   (match p
     [(Program info e)
      (CProgram info `((start . ,(explicate_tail e))))]))
