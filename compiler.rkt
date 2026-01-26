@@ -60,11 +60,11 @@
 (define (uniquify-exp env)
   (lambda (e)
     (match e
-      [(Var x)
-       (error "TODO: code goes here (uniquify-exp Var)")]
+      [(Var x) (Var (dict-ref env x))]
       [(Int n) (Int n)]
       [(Let x e body)
-       (error "TODO: code goes here (uniquify-exp Let)")]
+          (let ([new_var (gensym x)])
+            (Let new_var ((uniquify-exp env) e) ((uniquify-exp (dict-set env x new_var)) body)))]
       [(Prim op es)
        (Prim op (for/list ([e es]) ((uniquify-exp env) e)))])))
 
@@ -73,9 +73,51 @@
   (match p
     [(Program info e) (Program info ((uniquify-exp '()) e))]))
 
+
+(define (atomic? e)
+  (match e
+    [(Int _) #t]
+    [(Var _) #t]
+    [_ #f]))
+
+(define (wrap bindings body)
+  (foldr (λ (b acc)
+           (Let (car b) (cdr b) acc))
+         body
+         bindings))
+
+(define (rco_atom e)
+  (let ([e* (rco_exp e)])
+    (if (atomic? e*)
+        (values e* '())
+        (let ([t (gensym 'tmp)])
+          (values (Var t)
+                  (list (cons t e*)))))))
+
+(define (rco_exp e)
+  (match e
+    [(Int _) e]
+    [(Var _) e]
+    [(Let x rhs body)
+     (Let x (rco_exp rhs)
+          (rco_exp body))]
+    [(Prim op es)
+     (let loop ([es es] [atoms '()] [bindings '()])
+       (if (null? es)
+           (wrap bindings
+                 (Prim op (reverse atoms)))
+           (let-values ([(a bs) (rco_atom (car es))])
+             (loop (cdr es)
+                   (cons a atoms)
+                   (append bindings bs)))))]))
+
+  
+
 ;; remove-complex-opera* : Lvar -> Lvar^mon
 (define (remove-complex-opera* p)
-  (error "TODO: code goes here (remove-complex-opera*)"))
+  ;;(error "TODO: code goes here (remove-complex-opera*)"))
+   (match p
+    [(Program info e) (Program info (rco_exp e))]))
 
 ;; explicate-control : Lvar^mon -> Cvar
 (define (explicate-control p)
@@ -103,8 +145,8 @@
 (define compiler-passes
   `(
      ;; Uncomment the following passes as you finish them.
-     ;; ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
-     ;; ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
+     ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
+     ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
      ;; ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
      ;; ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
      ;; ("assign homes" ,assign-homes ,interp-x86-0)
