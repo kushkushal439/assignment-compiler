@@ -60,26 +60,89 @@
 (define (uniquify-exp env)
   (lambda (e)
     (match e
-      [(Var x)
-       (error "TODO: code goes here (uniquify-exp Var)")]
+      [(Var x) (Var (dict-ref env x))]
       [(Int n) (Int n)]
       [(Let x e body)
-       (error "TODO: code goes here (uniquify-exp Let)")]
+          (let ([new_var (gensym x)])
+            (Let new_var ((uniquify-exp env) e) ((uniquify-exp (dict-set env x new_var)) body)))]
       [(Prim op es)
        (Prim op (for/list ([e es]) ((uniquify-exp env) e)))])))
 
 ;; uniquify : Lvar -> Lvar
 (define (uniquify p)
+  ;; tests in var_test_4.rkt to var_test_8.rkt
   (match p
     [(Program info e) (Program info ((uniquify-exp '()) e))]))
 
+
+(define (atomic? e)
+  (match e
+    [(Int _) #t]
+    [(Var _) #t]
+    [_ #f]))
+
+(define (wrap bindings body)
+  (foldr (λ (b acc)
+           (Let (car b) (cdr b) acc))
+         body
+         bindings))
+
+(define (rco_atom e)
+  (let ([e* (rco_exp e)])
+    (if (atomic? e*)
+        (values e* '())
+        (let ([t (gensym 'tmp)])
+          (values (Var t)
+                  (list (cons t e*)))))))
+
+(define (rco_exp e)
+  (match e
+    [(Int _) e]
+    [(Var _) e]
+    [(Let x rhs body)
+     (Let x (rco_exp rhs)
+          (rco_exp body))]
+    [(Prim op es)
+     (let loop ([es es] [atoms '()] [bindings '()])
+       (if (null? es)
+           (wrap bindings
+                 (Prim op (reverse atoms)))
+           (let-values ([(a bs) (rco_atom (car es))])
+             (loop (cdr es)
+                   (cons a atoms)
+                   (append bindings bs)))))]))
+
 ;; remove-complex-opera* : Lvar -> Lvar^mon
 (define (remove-complex-opera* p)
-  (error "TODO: code goes here (remove-complex-opera*)"))
+  ;;(error "TODO: code goes here (remove-complex-opera*)"))
+  ;; tests in var_test_9.rkt to var_test_11.rkt
+   (match p
+    [(Program info e) (Program info (rco_exp e))]))
 
-;; explicate-control : Lvar^mon -> Cvar
+(define (explicate_tail e)
+  (match e
+    [(Var x) (Return (Var x))]
+    [(Int n) (Return (Int n))]
+    [(Let x rhs body)
+     (explicate_assign rhs x
+                       (explicate_tail body))]
+    [(Prim op es) (Return (Prim op es))]
+    [else #f]))
+
+(define (explicate_assign e x cont)
+  (match e
+    [(Var y) (Seq (Assign (Var x) (Var y)) cont)]
+    [(Int n) (Seq (Assign (Var x) (Int n)) cont)]
+    [(Let y rhs body) (explicate_assign rhs y
+                                        (explicate_assign body x cont))]
+    [(Prim op es) (Seq (Assign (Var x) (Prim op es)) cont)]
+    [else #f]))
+
 (define (explicate-control p)
-  (error "TODO: code goes here (explicate-control)"))
+  ;; tests in var_test_12.rkt to var_test_14.rkt
+  (match p
+    [(Program info e)
+     (CProgram info `((start . ,(explicate_tail e))))]))
 
 ;; select-instructions : Cvar -> x86var
 (define (select-instructions p)
@@ -103,9 +166,9 @@
 (define compiler-passes
   `(
      ;; Uncomment the following passes as you finish them.
-     ;; ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
-     ;; ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
-     ;; ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
+     ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
+     ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
+     ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
      ;; ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
      ;; ("assign homes" ,assign-homes ,interp-x86-0)
      ;; ("patch instructions" ,patch-instructions ,interp-x86-0)
