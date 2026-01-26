@@ -151,7 +151,6 @@
 (define (select-instructions p)
   (error "TODO: code goes here (select-instructions)"))
 
-
 ;; assign-homes : x86var -> x86var
 (define (assign-homes p)
   (error "TODO: code goes here (assign-homes)"))
