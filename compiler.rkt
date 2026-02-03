@@ -214,13 +214,57 @@
 ;; select-instructions : Cvar -> x86var
 (define (select-instructions p)
   ;; (error "TODO: code goes here (select-instructions)"))
+  ;; tests in var_test_15.rkt, var_test_16.rkt and int_test_4.rkt
   (match p
     [(CProgram info `((start . ,tail)))
      (X86Program info `((start . ,(Block '() (select-tail tail)))))]))
 
+(define (convert-arg a mp)
+  (match a
+    [(Imm n) (Imm n)]
+    [(Reg r) (Reg r)]
+    [(Deref r o) (Deref r o)]
+    [(Var x) (Deref 'rbp (- (dict-ref mp x)))]))
+
+(define (convert-instr i mp)
+  (match i
+    [(Instr op args)
+     (Instr op (map (λ (a) (convert-arg a mp)) args))]
+    [(Callq l n) (Callq l n)]
+    [(Jmp l) (Jmp l)]
+    [(Retq) (Retq)]))
+
+(define (convert_to_stack block mp)
+  (match block
+    [(Block info instrs)
+     (Block info
+            (map (λ (i) (convert-instr i mp)) instrs))]))
+
+(define (getlocations lst)
+  (let loop ([cur 8] [cnt 0] [mp '()] [lst lst])
+    (cond
+      [(equal? 0 (length lst)) mp]
+      [(dict-has-key? mp (car lst)) (loop cur cnt mp (cdr lst))]
+      [else (loop (+ cur 8) (+ cnt 1) (dict-set mp (car lst) cur) (cdr lst))])))
+
+(define (align16 n)
+  (if (zero? (modulo n 16)) n (+ n 8)))
+
 ;; assign-homes : x86var -> x86var
 (define (assign-homes p)
-  (error "TODO: code goes here (assign-homes)"))
+  (match p
+    [(X86Program info blocks)
+     (define locals (dict-ref info 'locals-types))
+     (define var-names (map car locals))
+     ;; now we should give stack locations to variables
+     ;; once thats done, change program to reflect that (use hash map to change whenever needed)
+     (let* ([mp (getlocations var-names)]
+            [stack-space (align16 (* 8 (length var-names)))]
+            [new-info (dict-set info 'stack-space stack-space)]
+            [new-blocks (for/list ([block-pair blocks])
+                          (cons (car block-pair)
+                                (convert_to_stack (cdr block-pair) mp)))])
+       (X86Program new-info new-blocks))]))
 
 ;; patch-instructions : x86var -> x86int
 (define (patch-instructions p)
@@ -240,7 +284,7 @@
      ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
      ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
      ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
-     ;; ("assign homes" ,assign-homes ,interp-x86-0)
+     ("assign homes" ,assign-homes ,interp-x86-0)
      ;; ("patch instructions" ,patch-instructions ,interp-x86-0)
      ;; ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
      ))
