@@ -266,9 +266,42 @@
                                 (convert_to_stack (cdr block-pair) mp)))])
        (X86Program new-info new-blocks))]))
 
+(define (patch-arg op args)
+  (cond
+    [(equal? op 'negq) (list (Instr op args))]
+    [(<= (length args) 1) (list (Instr op args))]
+    ;; now length 2, check if both are of type deref
+    [(and (Deref? (car args)) (Deref? (cadr args)))
+     ;; now both are of type deref, sus hogaya should do type by type then
+     (list
+      (Instr 'movq (list (car args) (Reg 'rax)))
+      (Instr op (list (Reg 'rax) (cadr args))))]
+      [else (list (Instr op args))]))
+
+(define (patch-instr instr)
+  (match instr
+    [(Callq l n) (list (Callq l n))]
+    [(Jmp l) (list (Jmp l))]
+    [(Retq) (list (Retq))]
+    [(Instr op args) (patch-arg op args)]))
+    
+
+(define (patch-block block)
+  (match block
+    [(Block info instrs)
+     (Block info
+            (let loop ([acc '()] [instrs instrs])
+              (if (null? instrs) acc
+                  (loop (append acc (patch-instr (car instrs)))
+                        (cdr instrs)))))]))
+
 ;; patch-instructions : x86var -> x86int
 (define (patch-instructions p)
-  (error "TODO: code goes here (patch-instructions)"))
+  (match p
+    [(X86Program info blocks)
+     (X86Program info
+       (for/list ([block-pair blocks])
+         (cons (car block-pair) (patch-block (cdr block-pair)))))]))
 
 ;; prelude-and-conclusion : x86int -> x86int
 (define (prelude-and-conclusion p)
@@ -285,6 +318,6 @@
      ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
      ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
      ("assign homes" ,assign-homes ,interp-x86-0)
-     ;; ("patch instructions" ,patch-instructions ,interp-x86-0)
+     ("patch instructions" ,patch-instructions ,interp-x86-0)
      ;; ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
      ))
