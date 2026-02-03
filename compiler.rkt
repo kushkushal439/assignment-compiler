@@ -213,7 +213,6 @@
 
 ;; select-instructions : Cvar -> x86var
 (define (select-instructions p)
-  ;; (error "TODO: code goes here (select-instructions)"))
   ;; tests in var_test_15.rkt, var_test_16.rkt and int_test_4.rkt
   (match p
     [(CProgram info `((start . ,tail)))
@@ -266,6 +265,10 @@
                                 (convert_to_stack (cdr block-pair) mp)))])
        (X86Program new-info new-blocks))]))
 
+(define (big-imm? a)
+  (and (Imm? a)
+       (> (abs (Imm-value a)) 65536)))
+
 (define (patch-arg op args)
   (cond
     [(equal? op 'negq) (list (Instr op args))]
@@ -276,7 +279,15 @@
      (list
       (Instr 'movq (list (car args) (Reg 'rax)))
       (Instr op (list (Reg 'rax) (cadr args))))]
-      [else (list (Instr op args))]))
+    [(and (big-imm? (car args)) (Deref? (cadr args)))
+     (list
+      (Instr 'movq (list (car args) (Reg 'rax)))
+      (Instr op (list (Reg 'rax) (cadr args))))]
+    [(and (Deref? (car args)) (big-imm? (cadr args)))
+     (list
+      (Instr 'movq (list (cadr args) (Reg 'rax)))
+      (Instr op (list (car args) (Reg 'rax))))]
+    [else (list (Instr op args))]))
 
 (define (patch-instr instr)
   (match instr
