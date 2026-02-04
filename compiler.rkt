@@ -279,14 +279,15 @@
      (list
       (Instr 'movq (list (car args) (Reg 'rax)))
       (Instr op (list (Reg 'rax) (cadr args))))]
-    [(and (big-imm? (car args)) (Deref? (cadr args)))
-     (list
-      (Instr 'movq (list (car args) (Reg 'rax)))
-      (Instr op (list (Reg 'rax) (cadr args))))]
-    [(and (Deref? (car args)) (big-imm? (cadr args)))
-     (list
-      (Instr 'movq (list (cadr args) (Reg 'rax)))
-      (Instr op (list (Reg 'rax) (car args))))]
+    [(and (big-imm? (car args)))
+    (list
+      (Instr 'movq (list (car args) (Reg 'rdx)))
+      (Instr op (list (Reg 'rdx) (cadr args))))]
+
+    [(and (big-imm? (cadr args)))
+    (list
+      (Instr 'movq (list (cadr args) (Reg 'rdx)))
+      (Instr op (list (Reg 'rdx) (car args))))]
     [else (list (Instr op args))]))
 
 (define (patch-instr instr)
@@ -315,29 +316,35 @@
          (cons (car block-pair) (patch-block (cdr block-pair)))))]))
 
 ;; prelude-and-conclusion : x86int -> x86int
+;; prelude-and-conclusion : x86int -> x86int
+;; prelude-and-conclusion : x86int -> x86int
 (define (prelude-and-conclusion p)
   (match p
     [(X86Program info blocks)
      (define stack-space (dict-ref info 'stack-space 0))
+
+     (define main-block
+       (cons 'main
+             (Block '()
+               (list
+                (Instr 'pushq (list (Reg 'rbp)))
+                (Instr 'movq  (list (Reg 'rsp) (Reg 'rbp)))
+                (Instr 'subq  (list (Imm stack-space) (Reg 'rsp)))
+                (Jmp 'start)))))
+
+     (define conclusion-block
+       (cons 'conclusion
+             (Block '()
+               (list
+                (Instr 'addq (list (Imm stack-space) (Reg 'rsp)))
+                (Instr 'popq (list (Reg 'rbp)))
+                (Retq)))))
+
      (X86Program info
-       (cons
-        (cons 'main
-              (Block '()
-                (list
-                 (Instr 'pushq (list (Reg 'rbp)))
-                 (Instr 'movq  (list (Reg 'rsp) (Reg 'rbp)))
-                 (Instr 'subq  (list (Imm stack-space) (Reg 'rsp)))
-                 (Jmp 'start))))
-        (map (λ (bp)
-               (if (eq? (car bp) 'conclusion)
-                   (cons 'conclusion
-                         (Block '()
-                           (list
-                            (Instr 'addq (list (Imm stack-space) (Reg 'rsp)))
-                            (Instr 'popq (list (Reg 'rbp)))
-                            (Retq))))
-                   bp))
-             blocks)))]))
+       (cons main-block
+             (append blocks (list conclusion-block))))]))
+
+
 
 
 ;; Define the compiler passes to be used by interp-tests and the grader
