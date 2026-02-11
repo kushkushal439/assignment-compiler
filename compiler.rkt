@@ -1,5 +1,6 @@
 #lang racket
 (require racket/set racket/stream)
+(require graph)
 (require racket/fixnum)
 (require "interp-Lint.rkt")
 (require "interp-Lvar.rkt")
@@ -267,7 +268,7 @@
 
 
 
-
+;;;;; liveness start
 
 (define (arg-loc a)
   (match a
@@ -343,6 +344,36 @@
                  [new-binfo (dict-set binfo 'live-after las)]
                  [new-blocks (list (cons label (Block new-binfo instrs)))])
             (X86Program info new-blocks))]))]))
+
+
+;; interfecne graph
+(define (build-interference p)
+  (match p
+    [(X86Program info blocks)
+     (define G (undirected-graph '()))
+     (let ([b (car blocks)])
+       (match b
+         [(cons label (Block binfo instrs))
+          (define live-after-list (dict-ref binfo 'live-after))
+          (for ([inst instrs]
+                [live-set live-after-list])
+            (match inst
+              [(Instr 'movq (list s d))
+               (for ([v live-set])
+                 (if (and (not (equal? v d)) (not (equal? v s)))
+                   (add-edge! G d v) (void)))]
+              [else
+              (let ([writes (instr-W inst)])
+                 (for ([d writes])
+                   (for ([v live-set])
+                     (if (not (equal? v d))
+                       (add-edge! G d v) 
+                       (void)))))]))]
+                       [else #false]))
+        (X86Program (dict-set info 'conflicts G) blocks)]
+      [else #false]))
+
+
 
 
 
