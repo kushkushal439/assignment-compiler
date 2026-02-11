@@ -260,10 +260,91 @@
      (let* ([mp (getlocations var-names)]
             [stack-space (align16 (* 8 (length var-names)))]
             [new-info (dict-set info 'stack-space stack-space)]
-            [new-blocks (for/list ([block-pair blocks])
-                          (cons (car block-pair)
-                                (convert_to_stack (cdr block-pair) mp)))])
+            [start-block (cdar blocks)]
+            [new-start-block (convert_to_stack start-block mp)]
+            [new-blocks (list (cons 'start new-start-block))])
        (X86Program new-info new-blocks))]))
+
+
+
+
+
+(define (arg-loc a)
+  (match a
+    [(Imm _) (set)]
+    [(Reg r) (set (Reg r))]
+    [(Var x) (set (Var x))]
+    [else (set)]))
+
+(define caller-saved-regs
+  (set (Reg 'rax) (Reg 'rcx) (Reg 'rdx) (Reg 'rsi)
+       (Reg 'rdi) (Reg 'r8) (Reg 'r9) (Reg 'r10) (Reg 'r11)))
+
+(define arg-regs
+  (list (Reg 'rdi) (Reg 'rsi) (Reg 'rdx) (Reg 'rcx) (Reg 'r8) (Reg 'r9)))
+
+(define (call-arg-regs arity)
+  (let loop ([i arity] [acc (set)])
+    (if (<= i 0) acc
+      ;; else :
+      (loop (sub1 i) (set-union acc (set (list-ref arg-regs (sub1 i))))))))
+
+
+(define (instr-R instr)
+  (match instr
+    [(Instr op args)
+     (match op
+       ['movq (arg-loc (first args))]
+       ['addq (set-union (arg-loc (first args)) (arg-loc (second args)))]
+       ['subq (set-union (arg-loc (first args)) (arg-loc (second args)))]
+       ['negq (arg-loc (first args))]
+       ['pushq (arg-loc (first args))]
+       ['popq (set)]
+       [else #false])]
+    [(Callq _ arity) (call-arg-regs arity)]
+    [(Jmp _) (set)]
+    [(Retq) (set)]
+    [else (set)]))
+
+(define (instr-W instr)
+  (match instr
+    [(Instr op args)
+     (match op
+       ['movq   (arg-loc (second args))]
+       ['addq   (arg-loc (second args))]
+       ['subq   (arg-loc (second args))]
+       ['negq   (arg-loc (first args))]
+       ['pushq  (set)]
+       ['popq   (arg-loc (first args))]
+       [else    #false])]
+    [(Callq _ _) caller-saved-regs]
+    [(Jmp _) (set)]
+    [(Retq) (set)]
+    [else (set)]))
+
+(define (live-after-list instrs)
+  (let loop ([rev (reverse instrs)] [cur (set (Reg 'rax) (Reg 'rsp))] [acc '()])
+    (if (null? rev) acc
+        ;; else :
+        (let* ([instr (car rev)]
+               [r (instr-R instr)]
+               [w (instr-W instr)]
+               [nxt (set-union r (set-subtract cur w))])
+          (loop (cdr rev) nxt (cons cur acc))))))
+
+(define (uncover_live p)
+  (match p
+    [(X86Program info blocks)
+     (let* ([label (caar blocks)]
+            [block (cdar blocks)])
+       (match block
+         [(Block binfo instrs)
+          (let* ([las (live-after-list instrs)]
+                 [new-binfo (dict-set binfo 'live-after las)]
+                 [new-blocks (list (cons label (Block new-binfo instrs)))])
+            (X86Program info new-blocks))]))]))
+
+
 
 (define (big-imm? a)
   (and (Imm? a)
