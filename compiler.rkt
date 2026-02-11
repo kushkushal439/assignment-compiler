@@ -290,7 +290,6 @@
       ;; else :
       (loop (sub1 i) (set-union acc (set (list-ref arg-regs (sub1 i))))))))
 
-
 (define (instr-R instr)
   (match instr
     [(Instr op args)
@@ -427,8 +426,6 @@
        (for/list ([block-pair blocks])
          (cons (car block-pair) (patch-block (cdr block-pair)))))]))
 
-;; prelude-and-conclusion : x86int -> x86int
-;; prelude-and-conclusion : x86int -> x86int
 ;; prelude-and-conclusion : x86int -> x86int
 (define (prelude-and-conclusion p)
   (match p
