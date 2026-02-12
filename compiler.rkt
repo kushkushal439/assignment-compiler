@@ -395,7 +395,16 @@
                 [saturation initial-saturation]
                 [colors initial-colors])
        (if (set-empty? W)
-           (apply-colors (dict-set info 'colors colors) blocks colors)
+           (let* ([used-callee-vals (filter (lambda (c) (or (<= 7 c 10) (= c -5))) (hash-values colors))]
+                  [used-callee-regs (for/set ([c used-callee-vals])
+                                      (match c 
+                                        [7 'rbx]
+                                        [8 'r12]
+                                        [9 'r13]
+                                        [10 'r14]
+                                        [-5 'r15]))]
+                  [new-info (dict-set info 'used-callee used-callee-regs)])
+             (apply-colors (dict-set new-info 'colors colors) blocks colors))
            ;; else :
            (let* ([u (pick-max-saturation W saturation)]
                   [unavailable-colors (hash-ref saturation u (set))]
@@ -489,33 +498,38 @@
        (for/list ([block-pair blocks])
          (cons (car block-pair) (patch-block (cdr block-pair)))))]))
 
-;; prelude-and-conclusion : x86int -> x86int
 (define (prelude-and-conclusion p)
   (match p
     [(X86Program info blocks)
      (define stack-space (dict-ref info 'stack-space 0))
+     (define callee-list  (set->list (dict-ref info 'used-callee (set))))
+     (define C (length callee-list))
+     (define callee-space (* 8 C))
+     ;; align(8s + 8c) - 8c
+     (define rsp-adjust (- (align16 (+ stack-space callee-space)) callee-space))
 
-     (define main-block
-       (cons 'main
-             (Block '()
-               (list
-                (Instr 'pushq (list (Reg 'rbp)))
-                (Instr 'movq  (list (Reg 'rsp) (Reg 'rbp)))
-                (Instr 'subq  (list (Imm stack-space) (Reg 'rsp)))
-                (Jmp 'start)))))
+     (define prelude-instrs
+       (append
+        (list (Instr 'pushq (list (Reg 'rbp)))
+              (Instr 'movq  (list (Reg 'rsp) (Reg 'rbp))))
+        ;; callee list
+        (append
+          (for/list ([r callee-list]) 
+            (Instr 'pushq (list (Reg r))))
+          (list (Instr 'subq  (list ( Imm rsp-adjust) (Reg 'rsp)))
+                        (Jmp 'start)))
+                        ))
 
-     (define conclusion-block
-       (cons 'conclusion
-             (Block '()
-               (list
-                (Instr 'addq (list (Imm stack-space) (Reg 'rsp)))
-                (Instr 'popq (list (Reg 'rbp)))
-                (Retq)))))
-
-     (X86Program info
-       (cons main-block
-             (append blocks (list conclusion-block))))]))
-
+     (define conclusion-instrs
+       (append
+        (list (Instr 'addq (list (Imm rsp-adjust) (Reg 'rsp))))
+        (for/list ([r (reverse callee-list)])
+          (Instr 'popq (list (Reg r))))
+        (list (Instr 'popq (list (Reg 'rbp)))
+              (Retq))))
+     (define main-block (cons 'main (Block '() prelude-instrs)))
+     (define conc-block (cons 'conclusion (Block '() conclusion-instrs)))
+     (X86Program info (cons main-block (append blocks (list conc-block))))]))
 
 
 
