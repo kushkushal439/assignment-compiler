@@ -268,7 +268,7 @@
 
 
 
-;;;;; liveness start
+;;;;; liveness start (A3)
 
 (define (arg-loc a)
   (match a
@@ -473,6 +473,8 @@
         ;; else :
         c )))
 
+
+;;; tests for uncover_live, build-interference, allocate registers in var_test_20 to var_test_24
 
 
 

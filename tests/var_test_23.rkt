@@ -1,0 +1,7 @@
+(let ([a (read)])
+  (let ([b (read)])
+    (let ([c (read)])
+      (let ([d (read)])
+        (let ([e (read)])
+          (let ([f (read)])
+            (+ a (+ b (+ c (+ d (+ e f)))))))))))
