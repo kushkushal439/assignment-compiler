@@ -372,6 +372,107 @@
         (X86Program (dict-set info 'conflicts G) blocks)]
       [else #false]))
 
+;;; now need to cdo graph coloring, greedy max saturation first algorithm
+
+(define (color->location c)
+  (cond
+    [(<= 0 c 10)
+     (Reg (match c
+            [0 'rcx] [1 'rdx] [2 'rsi] [3 'rdi] [4 'r8] [5 'r9] 
+            [6 'r10] [7 'rbx] [8 'r12] [9 'r13] [10 'r14]))]
+    [(>= c 11)
+     (let ([extra (* -8 (- c 10))]) ;; 11 -> -8, 12 -> -16, ...
+       (Deref 'rbp extra))]
+    [else
+     (Reg (match c [-1 'rax] [-2 'rsp] [-3 'rbp] [-4 'r11] [-5 'r15]))]))
+
+(define (convert-arg-color a colors)
+  (match a
+    [(Var x) (color->location (hash-ref colors a))]
+    [else a]))
+
+(define (convert-instr-color i colors)
+  (match i
+    [(Instr op args)
+     (Instr op (map (lambda (a) (convert-arg-color a colors)) args))]
+    [else i]))
+
+(define (apply-colors info blocks colors)
+  (define max-color (for/fold ([m 0]) ([c (hash-values colors)]) (max m c)))
+  (define extra (max 0 (- max-color 10)))
+  (define stack-space (align16 (* 8 extra)))
+  (define new-info (dict-set info 'stack-space stack-space))
+  (match blocks
+    [(cons (cons label (Block binfo instrs)) extra)
+     (define new-instrs (map (lambda (i) (convert-instr-color i colors)) instrs))
+     (define new-block (Block binfo new-instrs))
+     (X86Program new-info (cons (cons label new-block) extra))]))
+
+;; allocate-registers
+(define (allocate-registers p)
+  (match p
+    [(X86Program info blocks)
+     (define G (dict-ref info 'conflicts))
+     (define initial-saturation (make-hash))
+     (define initial-colors (make-hash))
+
+     (define (reg->color r)
+       (match r
+         ['rcx 0] ['rdx 1] ['rsi 2] ['rdi 3] ['r8 4] ['r9 5] 
+         ['r10 6] ['rbx 7] ['r12 8] ['r13 9] ['r14 10]
+         ['rax -1] ['rsp -2] ['rbp -3] ['r11 -4] ['r15 -5]
+         [else (error "Unknown register" r)]))
+     ;; mark which are registers
+     (for ([u (get-vertices G)])
+       (match u
+         [(Reg r) 
+          (define c (reg->color r))
+          (hash-set! initial-colors u c)
+          ;; update neighbors
+          (for ([v (get-neighbors G u)])
+             (define s (hash-ref initial-saturation v (set)))
+             (hash-set! initial-saturation v (set-add s c)))]
+         [else (void)]))
+
+     (define (get-worklist current-colors)
+       (list->set (filter (lambda (v) (not (hash-has-key? current-colors v))) (get-vertices G))))
+
+     (let loop ([W (get-worklist initial-colors)]
+                [saturation initial-saturation]
+                [colors initial-colors])
+       (if (set-empty? W)
+           (apply-colors (dict-set info 'colors colors) blocks colors)
+           ;; else :
+           (let* ([u (pick-max-saturation W saturation)]
+                  [unavailable-colors (hash-ref saturation u (set))]
+                  [c (find-mex unavailable-colors)])
+             (hash-set! colors u c)             
+             ;; update neighbours
+             (for ([v (get-neighbors G u)])
+               (when (set-member? W v)
+                 (define s (hash-ref saturation v (set)))
+                 (hash-set! saturation v (set-add s c))))
+             (loop (set-remove W u) saturation colors))))])) ;; repeat
+
+(define (pick-max-saturation W saturation)
+  (define (get-sat v) (set-count (hash-ref saturation v (set))))
+  (let loop ([ws (set->list W)]
+             [max-v (set-first W)]
+             [max-sat -1])
+    (if (null? ws)
+        max-v
+        (let* ([v (car ws)] [sat (get-sat v)])
+          (if (> sat max-sat)
+              (loop (cdr ws) v sat)
+              (loop (cdr ws) max-v max-sat))))))
+
+(define (find-mex s)
+  (let loop ([c 0])
+    (if (set-member? s c)
+        (loop (add1 c))
+        ;; else :
+        c )))
+
 
 
 
@@ -388,17 +489,17 @@
     [(and (Deref? (car args)) (Deref? (cadr args)))
      ;; now both are of type deref, sus hogaya should do type by type then
      (list
-      (Instr 'movq (list (car args) (Reg 'rax)))
-      (Instr op (list (Reg 'rax) (cadr args))))]
+      (Instr 'movq (list (car args) (Reg 'r11)))
+      (Instr op (list (Reg 'r11) (cadr args))))]
     [(and (big-imm? (car args)))
     (list
-      (Instr 'movq (list (car args) (Reg 'rdx)))
-      (Instr op (list (Reg 'rdx) (cadr args))))]
+      (Instr 'movq (list (car args) (Reg 'r11)))
+      (Instr op (list (Reg 'r11) (cadr args))))]
 
     [(and (big-imm? (cadr args)))
     (list
-      (Instr 'movq (list (cadr args) (Reg 'rdx)))
-      (Instr op (list (Reg 'rdx) (car args))))]
+      (Instr 'movq (list (cadr args) (Reg 'r11)))
+      (Instr op (list (Reg 'r11) (car args))))]
     [else (list (Instr op args))]))
 
 (define (patch-instr instr)
@@ -466,7 +567,10 @@
      ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
      ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
      ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
-     ("assign homes" ,assign-homes ,interp-x86-0)
+    ;;;  ("assign homes" ,assign-homes ,interp-x86-0)
+     ("uncover live" ,uncover_live ,interp-x86-0)
+     ("build interference graph" ,build-interference ,interp-x86-0)
+     ("allocate registers" ,allocate-registers ,interp-x86-0)
      ("patch instructions" ,patch-instructions ,interp-x86-0)
      ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
      ))
