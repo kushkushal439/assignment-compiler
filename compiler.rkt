@@ -227,8 +227,8 @@
 (define (arg-loc a)
   (match a
     [(Imm _) (set)]
-    [(Reg r) (set (Reg r))]
     [(Var x) (set (Var x))]
+    [(Reg r) (set (Reg r))]
     [else (set)]))
 
 (define caller-saved-regs
@@ -297,7 +297,6 @@
                  [new-binfo (dict-set binfo 'live-after las)]
                  [new-blocks (list (cons label (Block new-binfo instrs)))])
             (X86Program info new-blocks))]))]))
-
 
 ;; interfecne graph
 (define (build-interference p)
