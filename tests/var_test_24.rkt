@@ -1,0 +1,7 @@
+(let ([a 1])
+  (let ([b 1])
+    (let ([sum1 (+ a b)])
+      (let ([c 1])
+        (let ([d 1])
+          (let ([sum2 (+ c d)])
+            (+ sum1 sum2)))))))

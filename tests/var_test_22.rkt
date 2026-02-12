@@ -1,0 +1,6 @@
+(let ([a 1])
+  (let ([b a])
+    (let ([c b])
+      (let ([d c])
+        (let ([z 15])
+          (+ d z))))))
