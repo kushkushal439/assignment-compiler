@@ -4,9 +4,11 @@
 (require racket/fixnum)
 (require "interp-Lint.rkt")
 (require "interp-Lvar.rkt")
+(require "interp-Lif.rkt")
 (require "interp-Cvar.rkt")
 (require "interp.rkt")
 (require "type-check-Lvar.rkt")
+(require "type-check-Lif.rkt")
 (require "type-check-Cvar.rkt")
 (require "utilities.rkt")
 (provide (all-defined-out))
@@ -55,8 +57,24 @@
     [(Program info e) (Program info (pe-exp e))]))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; HW1 Passes
+;; HW Passes
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (shrink-exp e)
+    (match e
+      [(Prim 'and (list e1 e2)) (If (shrink-exp e1) (shrink-exp e2) (Bool #f))]
+      [(Prim 'or (list e1 e2)) (If (shrink-exp e1) (Bool #t) (shrink-exp e2))]
+      [(Prim op es) (Prim op (map shrink-exp es))]
+      [(If e1 e2 e3) (If (shrink-exp e1) (shrink-exp e2) (shrink-exp e3))]
+      [(Let x rhs body) 
+        (Let x (shrink-exp rhs) (shrink-exp body))]
+      [else e]))
+
+;; shrink : Lif -> Lif
+(define (shrink p)
+  (match p
+    [(Program info e) (Program info (shrink-exp e))]))
+
 
 (define (uniquify-exp env)
   (lambda (e)
@@ -502,31 +520,31 @@
   (match p
     [(X86Program info blocks)
      (define stack-space (dict-ref info 'stack-space 0))
-     (define callee-list  (set->list (dict-ref info 'used-callee (set))))
-     (define C (length callee-list))
-     (define callee-space (* 8 C))
-     ;; align(8s + 8c) - 8c
-     (define rsp-adjust (- (align16 (+ stack-space callee-space)) callee-space))
+     (define callee-list (set->list (dict-ref info 'used-callee (set))))
+     (define callee-space (* 8 (length callee-list)))
+     (define total-size (align16 (+ stack-space callee-space)))
 
      (define prelude-instrs
-       (append
+       (flatten
         (list (Instr 'pushq (list (Reg 'rbp)))
-              (Instr 'movq  (list (Reg 'rsp) (Reg 'rbp))))
-        ;; callee list
-        (append
-          (for/list ([r callee-list]) 
-            (Instr 'pushq (list (Reg r))))
-          (list (Instr 'subq  (list ( Imm rsp-adjust) (Reg 'rsp)))
-                        (Jmp 'start)))
-                        ))
+              (Instr 'movq  (list (Reg 'rsp) (Reg 'rbp)))
+              (Instr 'subq  (list (Imm total-size) (Reg 'rsp)))
+              (for/list ([r callee-list]
+                         [i (in-naturals)])
+                (let ([offset (+ stack-space (* 8 i) 8)]) 
+                  (Instr 'movq (list (Reg r) (Deref 'rbp (- offset))))))
+              (Jmp 'start))))
 
      (define conclusion-instrs
-       (append
-        (list (Instr 'addq (list (Imm rsp-adjust) (Reg 'rsp))))
-        (for/list ([r (reverse callee-list)])
-          (Instr 'popq (list (Reg r))))
-        (list (Instr 'popq (list (Reg 'rbp)))
-              (Retq))))
+       (flatten
+        (list 
+         (for/list ([r callee-list]
+                    [i (in-naturals)])
+           (let ([offset (+ stack-space (* 8 i) 8)])
+             (Instr 'movq (list (Deref 'rbp (- offset)) (Reg r)))))
+         (Instr 'addq (list (Imm total-size) (Reg 'rsp)))
+         (Instr 'popq (list (Reg 'rbp)))
+         (Retq))))
      (define main-block (cons 'main (Block '() prelude-instrs)))
      (define conc-block (cons 'conclusion (Block '() conclusion-instrs)))
      (X86Program info (cons main-block (append blocks (list conc-block))))]))
@@ -539,6 +557,7 @@
 (define compiler-passes
   `(
      ;; Uncomment the following passes as you finish them.
+     ("shrink" ,shrink ,interp-Lif ,type-check-Lif)
      ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
      ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
      ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
