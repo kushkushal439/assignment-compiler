@@ -216,8 +216,10 @@
 (define (select-instructions p)
   ;; tests in var_test_15.rkt, var_test_16.rkt and int_test_4.rkt
   (match p
-    [(CProgram info `((start . ,tail)))
-     (X86Program info `((start . ,(Block '() (select-tail tail)))))]))
+    [(CProgram info blocks)
+     (X86Program info
+      (for/list ([b blocks])
+        (cons (car b) (Block '() (select-tail (cdr b))))))]))
 
 (define (align16 n)
   (if (zero? (modulo n 16)) n (+ n 8)))
@@ -289,21 +291,21 @@
 (define (uncover_live p)
   (match p
     [(X86Program info blocks)
-     (let* ([label (caar blocks)]
-            [block (cdar blocks)])
-       (match block
-         [(Block binfo instrs)
-          (let* ([las (live-after-list instrs)]
-                 [new-binfo (dict-set binfo 'live-after las)]
-                 [new-blocks (list (cons label (Block new-binfo instrs)))])
-            (X86Program info new-blocks))]))]))
+     (define new-blocks
+       (for/list ([b blocks])
+         (match b
+           [(cons label (Block binfo instrs))
+            (let* ([las (live-after-list instrs)]
+                   [new-binfo (dict-set binfo 'live-after las)])
+              (cons label (Block new-binfo instrs)))])))
+     (X86Program info new-blocks)]))
 
 ;; interfecne graph
 (define (build-interference p)
   (match p
     [(X86Program info blocks)
      (define G (undirected-graph '()))
-     (let ([b (car blocks)])
+     (for ([b blocks])
        (match b
          [(cons label (Block binfo instrs))
           (define live-after-list (dict-ref binfo 'live-after))
@@ -312,18 +314,14 @@
             (match inst
               [(Instr 'movq (list s d))
                (for ([v live-set])
-                 (if (and (not (equal? v d)) (not (equal? v s)))
-                   (add-edge! G d v) (void)))]
+                 (unless (or (equal? v d) (equal? v s))
+                   (add-edge! G d v)))]
               [else
-              (let ([writes (instr-W inst)])
-                 (for ([d writes])
-                   (for ([v live-set])
-                     (if (not (equal? v d))
-                       (add-edge! G d v) 
-                       (void)))))]))]
-                       [else #false]))
-        (X86Program (dict-set info 'conflicts G) blocks)]
-      [else #false]))
+               (for ([d (instr-W inst)])
+                 (for ([v live-set])
+                   (unless (equal? v d)
+                     (add-edge! G d v))))]))]))
+     (X86Program (dict-set info 'conflicts G) blocks)]))
 
 ;;; now need to cdo graph coloring, greedy max saturation first algorithm
 
@@ -355,11 +353,14 @@
   (define extra (max 0 (- max-color 10)))
   (define stack-space (align16 (* 8 extra)))
   (define new-info (dict-set info 'stack-space stack-space))
-  (match blocks
-    [(cons (cons label (Block binfo instrs)) extra)
-     (define new-instrs (map (lambda (i) (convert-instr-color i colors)) instrs))
-     (define new-block (Block binfo new-instrs))
-     (X86Program new-info (cons (cons label new-block) extra))]))
+  (define new-blocks
+    (for/list ([b blocks])
+      (match b
+        [(cons label (Block binfo instrs))
+         (define new-instrs (map (lambda (i) (convert-instr-color i colors)) instrs))
+         (cons label (Block binfo new-instrs))])))
+         
+  (X86Program new-info new-blocks))
 
 ;; allocate-registers
 (define (allocate-registers p)
