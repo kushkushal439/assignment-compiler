@@ -64,24 +64,17 @@
 
 (define (shrink-exp e)
   (match e
-    ;; 1. Handle AND: (and e1 e2) -> (if e1 e2 #f)
     [(Prim 'and (list e1 e2)) 
      (If (shrink-exp e1) (shrink-exp e2) (Bool #f))]
-    
-    ;; 2. Handle OR: (or e1 e2) -> (if e1 #t e2)
     [(Prim 'or (list e1 e2)) 
      (If (shrink-exp e1) (Bool #t) (shrink-exp e2))]
-    
-    ;; 3. Standard Recursive Cases
     [(Prim op es) (Prim op (map shrink-exp es))]
     [(If e1 e2 e3) (If (shrink-exp e1) (shrink-exp e2) (shrink-exp e3))]
     [(Let x rhs body) (Let x (shrink-exp rhs) (shrink-exp body))]
-    
-    ;; 4. Base Cases
-    [(Bool b) (Bool b)] ;; Explicitly match/reconstruct Bool
+    [(Bool b) (Bool b)]
     [(Int n)  (Int n)]
     [(Var x)  (Var x)]
-    [else (error "shrink-exp: unhandled expression" e)])) ;; Catch weird cases
+    [else (error "shrink-exp" e)]))
 
 (define (shrink p)
   ;;; tests in cond_test_4.rkt to cond_test_7.rkt
