@@ -4,10 +4,14 @@
 (require racket/fixnum)
 (require "interp-Lint.rkt")
 (require "interp-Lvar.rkt")
+(require "interp-Lif.rkt")
 (require "interp-Cvar.rkt")
+(require "interp-Cif.rkt")
 (require "interp.rkt")
 (require "type-check-Lvar.rkt")
+(require "type-check-Lif.rkt")
 (require "type-check-Cvar.rkt")
+(require "type-check-Cif.rkt")
 (require "utilities.rkt")
 (provide (all-defined-out))
 
@@ -55,21 +59,47 @@
     [(Program info e) (Program info (pe-exp e))]))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; HW1 Passes
+;; HW Passes
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (shrink-exp e)
+  (match e
+    [(Prim 'and (list e1 e2)) 
+     (If (shrink-exp e1) (shrink-exp e2) (Bool #f))]
+    [(Prim 'or (list e1 e2)) 
+     (If (shrink-exp e1) (Bool #t) (shrink-exp e2))]
+    [(Prim op es) (Prim op (map shrink-exp es))]
+    [(If e1 e2 e3) (If (shrink-exp e1) (shrink-exp e2) (shrink-exp e3))]
+    [(Let x rhs body) (Let x (shrink-exp rhs) (shrink-exp body))]
+    [(Bool b) (Bool b)]
+    [(Int n)  (Int n)]
+    [(Var x)  (Var x)]
+    [else (error "shrink-exp" e)]))
+
+;; shrink : Lif -> Lif
+(define (shrink p)
+  ;;; tests in cond_test_4.rkt to cond_test_7.rkt
+  (match p
+    [(Program info e) (Program info (shrink-exp e))]))
+
 
 (define (uniquify-exp env)
   (lambda (e)
     (match e
       [(Var x) (Var (dict-ref env x))]
       [(Int n) (Int n)]
+      [(Bool b) (Bool b)]
       [(Let x e body)
           (let ([new_var (gensym x)])
             (Let new_var ((uniquify-exp env) e) ((uniquify-exp (dict-set env x new_var)) body)))]
       [(Prim op es)
-       (Prim op (for/list ([e es]) ((uniquify-exp env) e)))])))
+       (Prim op (for/list ([e es]) ((uniquify-exp env) e)))]
+      [(If e1 e2 e3) 
+       (If ((uniquify-exp env) e1)
+           ((uniquify-exp env) e2)
+           ((uniquify-exp env) e3))])))
 
-;; uniquify : Lvar -> Lvar
+;; uniquify : Lif -> Lif
 (define (uniquify p)
   ;; tests in var_test_4.rkt to var_test_8.rkt
   (match p
@@ -79,6 +109,7 @@
   (match e
     [(Int _) #t]
     [(Var _) #t]
+    [(Bool _) #t]
     [_ #f]))
 
 (define (wrap bindings body)
@@ -99,6 +130,8 @@
   (match e
     [(Int _) e]
     [(Var _) e]
+    [(Bool _) e]
+    [(If e1 e2 e3) (If (rco_exp e1) (rco_exp e2) (rco_exp e3))]
     [(Let x rhs body)
      (Let x (rco_exp rhs)
           (rco_exp body))]
@@ -112,37 +145,112 @@
                    (cons a atoms)
                    (append bindings bs)))))]))
 
-;; remove-complex-opera* : Lvar -> Lvar^mon
+;; remove-complex-opera* : Lif -> Lif^mon
 (define (remove-complex-opera* p)
-  ;;(error "TODO: code goes here (remove-complex-opera*)"))
   ;; tests in var_test_9.rkt to var_test_11.rkt
+  ;; cond tests in cond_test_8.rkt to cond_test_11.rkt
    (match p
     [(Program info e) (Program info (rco_exp e))]))
+
+
+;; explicate start
+
+
+;;; global store for blocks
+(define basic-blocks (make-hash))
+
+(define (create_block tail)
+  (match tail
+    [(Goto label) (Goto label)]
+    [else
+     (let ([label (gensym 'block)])
+       (hash-set! basic-blocks label tail)
+       (Goto label))]))
+
+(define (explicate_pred cnd thn els)
+  (match cnd
+    [(Var x)
+     (let ([thn-block (create_block thn)]
+           [els-block (create_block els)])
+       (IfStmt (Prim 'eq? (list (Var x) (Bool #t))) thn-block els-block))]
+
+    [(Let x rhs body)
+     (explicate_assign rhs x (explicate_pred body thn els))]
+
+    [(Prim op es)
+     (match op
+       ['not (explicate_pred (car es) els thn)]
+
+       [(or 'eq? '< '<= '> '>=)
+        (let ([thn-block (create_block thn)]
+              [els-block (create_block els)])
+          (IfStmt (Prim op es) thn-block els-block))]
+       [else
+        (let ([tmp (gensym 'tmp)]
+              [thn-block (create_block thn)]
+              [els-block (create_block els)])
+          (Seq (Assign (Var tmp) (Prim op es))
+               (IfStmt (Prim 'eq? (list (Var tmp) (Bool #t))) thn-block els-block)))])]
+    [(If cond true-branch false-branch)
+     (let ([thn-goto (create_block thn)]
+           [els-goto (create_block els)])
+          (explicate_pred cond 
+            (explicate_pred true-branch thn-goto els-goto)
+            (explicate_pred false-branch thn-goto els-goto)))]
+    [(Bool b)
+     (if b thn els)]
+    
+    [else (error "explicate_pred: unhandled condition" cnd)]))
 
 (define (explicate_tail e)
   (match e
     [(Var x) (Return (Var x))]
     [(Int n) (Return (Int n))]
+    [(Bool b) (Return (Bool b))]
     [(Let x rhs body)
-     (explicate_assign rhs x
-                       (explicate_tail body))]
+     (explicate_assign rhs x (explicate_tail body))] ;; other case handled by this
     [(Prim op es) (Return (Prim op es))]
+    [(If cnd thn els) 
+      (explicate_pred cnd (explicate_tail thn) (explicate_tail els))]
     [else #f]))
 
 (define (explicate_assign e x cont)
   (match e
     [(Var y) (Seq (Assign (Var x) (Var y)) cont)]
     [(Int n) (Seq (Assign (Var x) (Int n)) cont)]
-    [(Let y rhs body) (explicate_assign rhs y
-                                        (explicate_assign body x cont))]
+    [(Bool b) (Seq (Assign (Var x) (Bool b)) cont)]
+    [(Let y rhs body) (explicate_assign rhs y (explicate_assign body x cont))]
     [(Prim op es) (Seq (Assign (Var x) (Prim op es)) cont)]
+    [(If cnd thn els) 
+      (let ([c-block (create_block cont)])
+       (explicate_pred cnd 
+                       (explicate_assign thn x c-block)
+                       (explicate_assign els x c-block)))]
     [else #f]))
 
+;; explicate-control : Lif^mon -> Cif
 (define (explicate-control p)
   ;; tests in var_test_12.rkt to var_test_14.rkt
+  ;; L_if tests in cond_test_12.rkt to cond_test_15.rkt
   (match p
     [(Program info e)
-     (CProgram info `((start . ,(explicate_tail e))))]))
+     (set! basic-blocks (make-hash))
+     (define start-tail (explicate_tail e))
+     (define blocks
+       (cons (cons 'start start-tail)
+             (hash->list basic-blocks)))
+     (CProgram info blocks)]))
+
+
+;;;;; explicate end
+
+
+
+;;; select start
+
+
+(define (align16 n)
+  (if (zero? (modulo n 16)) n (+ n 8)))
 
 (define (var-name-of a)
   (match a
@@ -153,25 +261,41 @@
   (match e
     [(Int n) (Imm n)]
     [(Var x) (Var x)]
+    [(Bool #t) (Imm 1)]
+    [(Bool #f) (Imm 0)]
     [else (error "select-arg: non-atomic" e)]))
 
 (define (select-stmt s)
   (match s
+    [(Assign (Var x) (Prim (and op (or 'eq? '< '<= '> '>=)) (list a1 a2)))
+     (let ([cc (match op ['eq? 'e] ['< 'l] ['<= 'le] ['> 'g] ['>= 'ge])])
+       (list (Instr 'cmpq (list (select-arg a2) (select-arg a1)))
+             (Instr 'set (list cc (Reg 'al)))
+             (Instr 'movzbq (list (Reg 'al) (Var x)))))]
+
+    [(Assign (Var x) (Prim 'not (list a)))
+     (if (and (var-name-of a) (eq? (var-name-of a) x))
+         (list (Instr 'xorq (list (Imm 1) (Var x))))
+         (list (Instr 'movq (list (select-arg a) (Var x)))
+               (Instr 'xorq (list (Imm 1) (Var x)))))]
+
     [(Assign (Var x) (Prim '+ (list a1 a2)))
      (cond
        [(and (var-name-of a1) (eq? (var-name-of a1) x))
         (list (Instr 'addq (list (select-arg a2) (Var x))))]
-       
        [(and (var-name-of a2) (eq? (var-name-of a2) x))
         (list (Instr 'addq (list (select-arg a1) (Var x))))]
-       
        [else
         (list (Instr 'movq (list (select-arg a1) (Var x)))
               (Instr 'addq (list (select-arg a2) (Var x))))])]
 
     [(Assign (Var x) (Prim '- (list a)))
-     (list (Instr 'movq (list (select-arg a) (Var x)))
-           (Instr 'negq (list (Var x))))]
+      (list (Instr 'movq (list (select-arg a) (Var x)))
+        (Instr 'negq (list (Var x))))]
+
+    [(Assign (Var x) (Prim '- (list a1 a2)))
+      (list (Instr 'movq (list (select-arg a1) (Var x)))
+        (Instr 'subq (list (select-arg a2) (Var x))))]
 
     [(Assign (Var x) (Prim 'read '()))
      (list (Callq 'read_int 0)
@@ -182,45 +306,54 @@
 
 (define (select-tail t)
   (match t
-    ;; Return of atomic values
+
+    [(Goto label) (list (Jmp label))]
+
+    [(IfStmt (Prim (and op (or 'eq? '< '<= '> '>=)) (list a1 a2)) (Goto thn) (Goto els))
+     (let ([cc (match op ['eq? 'e] ['< 'l] ['<= 'le] ['> 'g] ['>= 'ge])])
+       (list (Instr 'cmpq (list (select-arg a2) (select-arg a1)))
+             (JmpIf cc thn)
+             (Jmp els)))]
+
     [(Return (Var x))
      (list (Instr 'movq (list (Var x) (Reg 'rax)))
-       (Jmp 'conclusion))]
+           (Jmp 'conclusion))]
     [(Return (Int n))
      (list (Instr 'movq (list (Imm n) (Reg 'rax)))
-       (Jmp 'conclusion))]
+           (Jmp 'conclusion))]
+    [(Return (Bool b))
+     (list (Instr 'movq (list (select-arg (Bool b)) (Reg 'rax)))
+           (Jmp 'conclusion))]
 
-    ;; other stuff, same as before but rax reg.
+
     [(Return (Prim '+ (list a1 a2)))
      (list (Instr 'movq (list (select-arg a1) (Reg 'rax)))
-       (Instr 'addq (list (select-arg a2) (Reg 'rax)))
-       (Jmp 'conclusion))]
+           (Instr 'addq (list (select-arg a2) (Reg 'rax)))
+           (Jmp 'conclusion))]
     [(Return (Prim '- (list a)))
      (list (Instr 'movq (list (select-arg a) (Reg 'rax)))
-       (Instr 'negq (list (Reg 'rax)))
-       (Jmp 'conclusion))]
+           (Instr 'negq (list (Reg 'rax)))
+           (Jmp 'conclusion))]
     [(Return (Prim '- (list a1 a2)))
      (list (Instr 'movq (list (select-arg a1) (Reg 'rax)))
-       (Instr 'subq (list (select-arg a2) (Reg 'rax)))
-       (Jmp 'conclusion))]
+           (Instr 'subq (list (select-arg a2) (Reg 'rax)))
+           (Jmp 'conclusion))]
     [(Return (Prim 'read '()))
      (list (Callq 'read_int 0)
-       (Jmp 'conclusion))]
-    ;; Sequence
-    [(Seq s t)
+           (Jmp 'conclusion))]
+    [(Seq s tail)
      (append (select-stmt s)
-     (select-tail t))]))
+             (select-tail tail))]))
 
-
-;; select-instructions : Cvar -> x86var
+;; select-instructions : Cif -> x86if
 (define (select-instructions p)
-  ;; tests in var_test_15.rkt, var_test_16.rkt and int_test_4.rkt
   (match p
-    [(CProgram info `((start . ,tail)))
-     (X86Program info `((start . ,(Block '() (select-tail tail)))))]))
+    [(CProgram info blocks)
+     (X86Program info
+      (for/list ([b blocks])
+        (cons (car b) (Block '() (select-tail (cdr b))))))]))
 
-(define (align16 n)
-  (if (zero? (modulo n 16)) n (+ n 8)))
+;;; select end
 
 ;;;;; liveness start (A3)
 
@@ -289,21 +422,21 @@
 (define (uncover_live p)
   (match p
     [(X86Program info blocks)
-     (let* ([label (caar blocks)]
-            [block (cdar blocks)])
-       (match block
-         [(Block binfo instrs)
-          (let* ([las (live-after-list instrs)]
-                 [new-binfo (dict-set binfo 'live-after las)]
-                 [new-blocks (list (cons label (Block new-binfo instrs)))])
-            (X86Program info new-blocks))]))]))
+     (define new-blocks
+       (for/list ([b blocks])
+         (match b
+           [(cons label (Block binfo instrs))
+            (let* ([las (live-after-list instrs)]
+                   [new-binfo (dict-set binfo 'live-after las)])
+              (cons label (Block new-binfo instrs)))])))
+     (X86Program info new-blocks)]))
 
 ;; interfecne graph
 (define (build-interference p)
   (match p
     [(X86Program info blocks)
      (define G (undirected-graph '()))
-     (let ([b (car blocks)])
+     (for ([b blocks])
        (match b
          [(cons label (Block binfo instrs))
           (define live-after-list (dict-ref binfo 'live-after))
@@ -312,18 +445,14 @@
             (match inst
               [(Instr 'movq (list s d))
                (for ([v live-set])
-                 (if (and (not (equal? v d)) (not (equal? v s)))
-                   (add-edge! G d v) (void)))]
+                 (unless (or (equal? v d) (equal? v s))
+                   (add-edge! G d v)))]
               [else
-              (let ([writes (instr-W inst)])
-                 (for ([d writes])
-                   (for ([v live-set])
-                     (if (not (equal? v d))
-                       (add-edge! G d v) 
-                       (void)))))]))]
-                       [else #false]))
-        (X86Program (dict-set info 'conflicts G) blocks)]
-      [else #false]))
+               (for ([d (instr-W inst)])
+                 (for ([v live-set])
+                   (unless (equal? v d)
+                     (add-edge! G d v))))]))]))
+     (X86Program (dict-set info 'conflicts G) blocks)]))
 
 ;;; now need to cdo graph coloring, greedy max saturation first algorithm
 
@@ -355,11 +484,14 @@
   (define extra (max 0 (- max-color 10)))
   (define stack-space (align16 (* 8 extra)))
   (define new-info (dict-set info 'stack-space stack-space))
-  (match blocks
-    [(cons (cons label (Block binfo instrs)) extra)
-     (define new-instrs (map (lambda (i) (convert-instr-color i colors)) instrs))
-     (define new-block (Block binfo new-instrs))
-     (X86Program new-info (cons (cons label new-block) extra))]))
+  (define new-blocks
+    (for/list ([b blocks])
+      (match b
+        [(cons label (Block binfo instrs))
+         (define new-instrs (map (lambda (i) (convert-instr-color i colors)) instrs))
+         (cons label (Block binfo new-instrs))])))
+         
+  (X86Program new-info new-blocks))
 
 ;; allocate-registers
 (define (allocate-registers p)
@@ -501,31 +633,31 @@
   (match p
     [(X86Program info blocks)
      (define stack-space (dict-ref info 'stack-space 0))
-     (define callee-list  (set->list (dict-ref info 'used-callee (set))))
-     (define C (length callee-list))
-     (define callee-space (* 8 C))
-     ;; align(8s + 8c) - 8c
-     (define rsp-adjust (- (align16 (+ stack-space callee-space)) callee-space))
+     (define callee-list (set->list (dict-ref info 'used-callee (set))))
+     (define callee-space (* 8 (length callee-list)))
+     (define total-size (align16 (+ stack-space callee-space)))
 
      (define prelude-instrs
-       (append
+       (flatten
         (list (Instr 'pushq (list (Reg 'rbp)))
-              (Instr 'movq  (list (Reg 'rsp) (Reg 'rbp))))
-        ;; callee list
-        (append
-          (for/list ([r callee-list]) 
-            (Instr 'pushq (list (Reg r))))
-          (list (Instr 'subq  (list ( Imm rsp-adjust) (Reg 'rsp)))
-                        (Jmp 'start)))
-                        ))
+              (Instr 'movq  (list (Reg 'rsp) (Reg 'rbp)))
+              (Instr 'subq  (list (Imm total-size) (Reg 'rsp)))
+              (for/list ([r callee-list]
+                         [i (in-naturals)])
+                (let ([offset (+ stack-space (* 8 i) 8)]) 
+                  (Instr 'movq (list (Reg r) (Deref 'rbp (- offset))))))
+              (Jmp 'start))))
 
      (define conclusion-instrs
-       (append
-        (list (Instr 'addq (list (Imm rsp-adjust) (Reg 'rsp))))
-        (for/list ([r (reverse callee-list)])
-          (Instr 'popq (list (Reg r))))
-        (list (Instr 'popq (list (Reg 'rbp)))
-              (Retq))))
+       (flatten
+        (list 
+         (for/list ([r callee-list]
+                    [i (in-naturals)])
+           (let ([offset (+ stack-space (* 8 i) 8)])
+             (Instr 'movq (list (Deref 'rbp (- offset)) (Reg r)))))
+         (Instr 'addq (list (Imm total-size) (Reg 'rsp)))
+         (Instr 'popq (list (Reg 'rbp)))
+         (Retq))))
      (define main-block (cons 'main (Block '() prelude-instrs)))
      (define conc-block (cons 'conclusion (Block '() conclusion-instrs)))
      (X86Program info (cons main-block (append blocks (list conc-block))))]))
@@ -538,14 +670,20 @@
 (define compiler-passes
   `(
      ;; Uncomment the following passes as you finish them.
-     ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
-     ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
-     ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
-     ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
-    ;;;  ("assign homes" ,assign-homes ,interp-x86-0)
-     ("uncover live" ,uncover_live ,interp-x86-0)
-     ("build interference graph" ,build-interference ,interp-x86-0)
-     ("allocate registers" ,allocate-registers ,interp-x86-0)
-     ("patch instructions" ,patch-instructions ,interp-x86-0)
-     ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
+    ;;;  ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
+    ;;;  ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
+    ;;;  ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
+    ;;;  ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
+    ;;; ;;;  ("assign homes" ,assign-homes ,interp-x86-0)
+    ;;;  ("uncover live" ,uncover_live ,interp-x86-0)
+    ;;;  ("build interference graph" ,build-interference ,interp-x86-0)
+    ;;;  ("allocate registers" ,allocate-registers ,interp-x86-0)
+    ;;;  ("patch instructions" ,patch-instructions ,interp-x86-0)
+    ;;;  ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
+
+     ("shrink" ,shrink ,interp-Lif ,type-check-Lif)
+     ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)
+     ("remove complex opera*" ,remove-complex-opera* ,interp-Lif ,type-check-Lif)
+     ("explicate control" ,explicate-control ,interp-Cif ,type-check-Cif)
+     ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
      ))
