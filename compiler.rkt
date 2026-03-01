@@ -236,10 +236,94 @@
      (CProgram info blocks)]))
 
 
-
-
-
 ;;;;; explicate end
+
+
+
+;;; select start
+
+
+(define (align16 n)
+  (if (zero? (modulo n 16)) n (+ n 8)))
+
+;;; (define (var-name-of a)
+;;;   (match a
+;;;     [(Var y) y]
+;;;     [else #f]))
+
+;;; (define (select-arg e)
+;;;   (match e
+;;;     [(Int n) (Imm n)]
+;;;     [(Var x) (Var x)]
+;;;     [else (error "select-arg: non-atomic" e)]))
+
+;;; (define (select-stmt s)
+;;;   (match s
+;;;     [(Assign (Var x) (Prim '+ (list a1 a2)))
+;;;      (cond
+;;;        [(and (var-name-of a1) (eq? (var-name-of a1) x))
+;;;         (list (Instr 'addq (list (select-arg a2) (Var x))))]
+       
+;;;        [(and (var-name-of a2) (eq? (var-name-of a2) x))
+;;;         (list (Instr 'addq (list (select-arg a1) (Var x))))]
+       
+;;;        [else
+;;;         (list (Instr 'movq (list (select-arg a1) (Var x)))
+;;;               (Instr 'addq (list (select-arg a2) (Var x))))])]
+
+;;;     [(Assign (Var x) (Prim '- (list a)))
+;;;      (list (Instr 'movq (list (select-arg a) (Var x)))
+;;;            (Instr 'negq (list (Var x))))]
+
+;;;     [(Assign (Var x) (Prim 'read '()))
+;;;      (list (Callq 'read_int 0)
+;;;            (Instr 'movq (list (Reg 'rax) (Var x))))]
+
+;;;     [(Assign (Var x) e)
+;;;      (list (Instr 'movq (list (select-arg e) (Var x))))]))
+
+;;; (define (select-tail t)
+;;;   (match t
+;;;     ;; Return of atomic values
+;;;     [(Return (Var x))
+;;;      (list (Instr 'movq (list (Var x) (Reg 'rax)))
+;;;        (Jmp 'conclusion))]
+;;;     [(Return (Int n))
+;;;      (list (Instr 'movq (list (Imm n) (Reg 'rax)))
+;;;        (Jmp 'conclusion))]
+
+;;;     ;; other stuff, same as before but rax reg.
+;;;     [(Return (Prim '+ (list a1 a2)))
+;;;      (list (Instr 'movq (list (select-arg a1) (Reg 'rax)))
+;;;        (Instr 'addq (list (select-arg a2) (Reg 'rax)))
+;;;        (Jmp 'conclusion))]
+;;;     [(Return (Prim '- (list a)))
+;;;      (list (Instr 'movq (list (select-arg a) (Reg 'rax)))
+;;;        (Instr 'negq (list (Reg 'rax)))
+;;;        (Jmp 'conclusion))]
+;;;     [(Return (Prim '- (list a1 a2)))
+;;;      (list (Instr 'movq (list (select-arg a1) (Reg 'rax)))
+;;;        (Instr 'subq (list (select-arg a2) (Reg 'rax)))
+;;;        (Jmp 'conclusion))]
+;;;     [(Return (Prim 'read '()))
+;;;      (list (Callq 'read_int 0)
+;;;        (Jmp 'conclusion))]
+;;;     ;; Sequence
+;;;     [(Seq s t)
+;;;      (append (select-stmt s)
+;;;      (select-tail t))]))
+
+
+;;; ;; select-instructions : Cvar -> x86var
+;;; (define (select-instructions p)
+;;;   ;; tests in var_test_15.rkt, var_test_16.rkt and int_test_4.rkt
+;;;   (match p
+;;;     [(CProgram info blocks)
+;;;      (X86Program info
+;;;       (for/list ([b blocks])
+;;;         (cons (car b) (Block '() (select-tail (cdr b))))))]))
+
+
 (define (var-name-of a)
   (match a
     [(Var y) y]
@@ -249,25 +333,41 @@
   (match e
     [(Int n) (Imm n)]
     [(Var x) (Var x)]
+    [(Bool #t) (Imm 1)]
+    [(Bool #f) (Imm 0)]
     [else (error "select-arg: non-atomic" e)]))
 
 (define (select-stmt s)
   (match s
+    [(Assign (Var x) (Prim (and op (or 'eq? '< '<= '> '>=)) (list a1 a2)))
+     (let ([cc (match op ['eq? 'e] ['< 'l] ['<= 'le] ['> 'g] ['>= 'ge])])
+       (list (Instr 'cmpq (list (select-arg a2) (select-arg a1)))
+             (Instr 'set (list cc (Reg 'al)))
+             (Instr 'movzbq (list (Reg 'al) (Var x)))))]
+
+    [(Assign (Var x) (Prim 'not (list a)))
+     (if (and (var-name-of a) (eq? (var-name-of a) x))
+         (list (Instr 'xorq (list (Imm 1) (Var x))))
+         (list (Instr 'movq (list (select-arg a) (Var x)))
+               (Instr 'xorq (list (Imm 1) (Var x)))))]
+
     [(Assign (Var x) (Prim '+ (list a1 a2)))
      (cond
        [(and (var-name-of a1) (eq? (var-name-of a1) x))
         (list (Instr 'addq (list (select-arg a2) (Var x))))]
-       
        [(and (var-name-of a2) (eq? (var-name-of a2) x))
         (list (Instr 'addq (list (select-arg a1) (Var x))))]
-       
        [else
         (list (Instr 'movq (list (select-arg a1) (Var x)))
               (Instr 'addq (list (select-arg a2) (Var x))))])]
 
     [(Assign (Var x) (Prim '- (list a)))
-     (list (Instr 'movq (list (select-arg a) (Var x)))
-           (Instr 'negq (list (Var x))))]
+      (list (Instr 'movq (list (select-arg a) (Var x)))
+        (Instr 'negq (list (Var x))))]
+
+    [(Assign (Var x) (Prim '- (list a1 a2)))
+      (list (Instr 'movq (list (select-arg a1) (Var x)))
+        (Instr 'subq (list (select-arg a2) (Var x))))]
 
     [(Assign (Var x) (Prim 'read '()))
      (list (Callq 'read_int 0)
@@ -278,47 +378,54 @@
 
 (define (select-tail t)
   (match t
-    ;; Return of atomic values
+
+    [(Goto label) (list (Jmp label))]
+
+    [(IfStmt (Prim (and op (or 'eq? '< '<= '> '>=)) (list a1 a2)) (Goto thn) (Goto els))
+     (let ([cc (match op ['eq? 'e] ['< 'l] ['<= 'le] ['> 'g] ['>= 'ge])])
+       (list (Instr 'cmpq (list (select-arg a2) (select-arg a1)))
+             (JmpIf cc thn)
+             (Jmp els)))]
+
     [(Return (Var x))
      (list (Instr 'movq (list (Var x) (Reg 'rax)))
-       (Jmp 'conclusion))]
+           (Jmp 'conclusion))]
     [(Return (Int n))
      (list (Instr 'movq (list (Imm n) (Reg 'rax)))
-       (Jmp 'conclusion))]
+           (Jmp 'conclusion))]
+    [(Return (Bool b))
+     (list (Instr 'movq (list (select-arg (Bool b)) (Reg 'rax)))
+           (Jmp 'conclusion))]
 
-    ;; other stuff, same as before but rax reg.
+
     [(Return (Prim '+ (list a1 a2)))
      (list (Instr 'movq (list (select-arg a1) (Reg 'rax)))
-       (Instr 'addq (list (select-arg a2) (Reg 'rax)))
-       (Jmp 'conclusion))]
+           (Instr 'addq (list (select-arg a2) (Reg 'rax)))
+           (Jmp 'conclusion))]
     [(Return (Prim '- (list a)))
      (list (Instr 'movq (list (select-arg a) (Reg 'rax)))
-       (Instr 'negq (list (Reg 'rax)))
-       (Jmp 'conclusion))]
+           (Instr 'negq (list (Reg 'rax)))
+           (Jmp 'conclusion))]
     [(Return (Prim '- (list a1 a2)))
      (list (Instr 'movq (list (select-arg a1) (Reg 'rax)))
-       (Instr 'subq (list (select-arg a2) (Reg 'rax)))
-       (Jmp 'conclusion))]
+           (Instr 'subq (list (select-arg a2) (Reg 'rax)))
+           (Jmp 'conclusion))]
     [(Return (Prim 'read '()))
      (list (Callq 'read_int 0)
-       (Jmp 'conclusion))]
-    ;; Sequence
-    [(Seq s t)
+           (Jmp 'conclusion))]
+    [(Seq s tail)
      (append (select-stmt s)
-     (select-tail t))]))
-
+             (select-tail tail))]))
 
 ;; select-instructions : Cvar -> x86var
 (define (select-instructions p)
-  ;; tests in var_test_15.rkt, var_test_16.rkt and int_test_4.rkt
   (match p
     [(CProgram info blocks)
      (X86Program info
       (for/list ([b blocks])
         (cons (car b) (Block '() (select-tail (cdr b))))))]))
 
-(define (align16 n)
-  (if (zero? (modulo n 16)) n (+ n 8)))
+;;; select end
 
 ;;;;; liveness start (A3)
 
@@ -650,4 +757,5 @@
      ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)
      ("remove complex opera*" ,remove-complex-opera* ,interp-Lif ,type-check-Lif)
      ("explicate control" ,explicate-control ,interp-Cif ,type-check-Cif)
+     ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
      ))
