@@ -6,10 +6,12 @@
 (require "interp-Lvar.rkt")
 (require "interp-Lif.rkt")
 (require "interp-Cvar.rkt")
+(require "interp-Cif.rkt")
 (require "interp.rkt")
 (require "type-check-Lvar.rkt")
 (require "type-check-Lif.rkt")
 (require "type-check-Cvar.rkt")
+(require "type-check-Cif.rkt")
 (require "utilities.rkt")
 (provide (all-defined-out))
 
@@ -61,17 +63,28 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define (shrink-exp e)
-    (match e
-      [(Prim 'and (list e1 e2)) (If (shrink-exp e1) (shrink-exp e2) (Bool #f))]
-      [(Prim 'or (list e1 e2)) (If (shrink-exp e1) (Bool #t) (shrink-exp e2))]
-      [(Prim op es) (Prim op (map shrink-exp es))]
-      [(If e1 e2 e3) (If (shrink-exp e1) (shrink-exp e2) (shrink-exp e3))]
-      [(Let x rhs body) 
-        (Let x (shrink-exp rhs) (shrink-exp body))]
-      [else e]))
+  (match e
+    ;; 1. Handle AND: (and e1 e2) -> (if e1 e2 #f)
+    [(Prim 'and (list e1 e2)) 
+     (If (shrink-exp e1) (shrink-exp e2) (Bool #f))]
+    
+    ;; 2. Handle OR: (or e1 e2) -> (if e1 #t e2)
+    [(Prim 'or (list e1 e2)) 
+     (If (shrink-exp e1) (Bool #t) (shrink-exp e2))]
+    
+    ;; 3. Standard Recursive Cases
+    [(Prim op es) (Prim op (map shrink-exp es))]
+    [(If e1 e2 e3) (If (shrink-exp e1) (shrink-exp e2) (shrink-exp e3))]
+    [(Let x rhs body) (Let x (shrink-exp rhs) (shrink-exp body))]
+    
+    ;; 4. Base Cases
+    [(Bool b) (Bool b)] ;; Explicitly match/reconstruct Bool
+    [(Int n)  (Int n)]
+    [(Var x)  (Var x)]
+    [else (error "shrink-exp: unhandled expression" e)])) ;; Catch weird cases
 
-;; shrink : Lif -> Lif
 (define (shrink p)
+  ;;; tests in cond_test_4.rkt to cond_test_7.rkt
   (match p
     [(Program info e) (Program info (shrink-exp e))]))
 
@@ -81,11 +94,16 @@
     (match e
       [(Var x) (Var (dict-ref env x))]
       [(Int n) (Int n)]
+      [(Bool b) (Bool b)]
       [(Let x e body)
           (let ([new_var (gensym x)])
             (Let new_var ((uniquify-exp env) e) ((uniquify-exp (dict-set env x new_var)) body)))]
       [(Prim op es)
-       (Prim op (for/list ([e es]) ((uniquify-exp env) e)))])))
+       (Prim op (for/list ([e es]) ((uniquify-exp env) e)))]
+      [(If e1 e2 e3) 
+       (If ((uniquify-exp env) e1)
+           ((uniquify-exp env) e2)
+           ((uniquify-exp env) e3))])))
 
 ;; uniquify : Lvar -> Lvar
 (define (uniquify p)
@@ -97,6 +115,7 @@
   (match e
     [(Int _) #t]
     [(Var _) #t]
+    [(Bool _) #t]
     [_ #f]))
 
 (define (wrap bindings body)
@@ -117,6 +136,8 @@
   (match e
     [(Int _) e]
     [(Var _) e]
+    [(Bool _) e]
+    [(If e1 e2 e3) (If (rco_exp e1) (rco_exp e2) (rco_exp e3))]
     [(Let x rhs body)
      (Let x (rco_exp rhs)
           (rco_exp body))]
@@ -132,36 +153,100 @@
 
 ;; remove-complex-opera* : Lvar -> Lvar^mon
 (define (remove-complex-opera* p)
-  ;;(error "TODO: code goes here (remove-complex-opera*)"))
   ;; tests in var_test_9.rkt to var_test_11.rkt
+  ;; cond tests in cond_test_8.rkt to cond_test_11.rkt
    (match p
     [(Program info e) (Program info (rco_exp e))]))
+
+;;; global store for blocks
+(define basic-blocks (make-hash))
+
+(define (create_block tail)
+  (match tail
+    [(Goto label) (Goto label)]
+    [else
+     (let ([label (gensym 'block)])
+       (hash-set! basic-blocks label tail)
+       (Goto label))]))
+
+(define (explicate_pred cnd thn els)
+  (match cnd
+    [(Var x)
+     (let ([thn-block (create_block thn)]
+           [els-block (create_block els)])
+       (IfStmt (Prim 'eq? (list (Var x) (Bool #t))) thn-block els-block))]
+
+    [(Let x rhs body)
+     (explicate_assign rhs x (explicate_pred body thn els))]
+
+    [(Prim op es)
+     (match op
+       ['not (explicate_pred (car es) els thn)]
+
+       [(or 'eq? '< '<= '> '>=)
+        (let ([thn-block (create_block thn)]
+              [els-block (create_block els)])
+          (IfStmt (Prim op es) thn-block els-block))]
+       [else
+        (let ([tmp (gensym 'tmp)]
+              [thn-block (create_block thn)]
+              [els-block (create_block els)])
+          (Seq (Assign (Var tmp) (Prim op es))
+               (IfStmt (Prim 'eq? (list (Var tmp) (Bool #t))) thn-block els-block)))])]
+    [(If cond true-branch false-branch)
+     (let ([thn-goto (create_block thn)]
+           [els-goto (create_block els)])
+          (explicate_pred cond 
+            (explicate_pred true-branch thn-goto els-goto)
+            (explicate_pred false-branch thn-goto els-goto)))]
+    [(Bool b)
+     (if b thn els)]
+    
+    [else (error "explicate_pred: unhandled condition" cnd)]))
 
 (define (explicate_tail e)
   (match e
     [(Var x) (Return (Var x))]
     [(Int n) (Return (Int n))]
+    [(Bool b) (Return (Bool b))]
     [(Let x rhs body)
-     (explicate_assign rhs x
-                       (explicate_tail body))]
+     (explicate_assign rhs x (explicate_tail body))] ;; other case handled by this
     [(Prim op es) (Return (Prim op es))]
+    [(If cnd thn els) 
+      (explicate_pred cnd (explicate_tail thn) (explicate_tail els))]
     [else #f]))
 
 (define (explicate_assign e x cont)
   (match e
     [(Var y) (Seq (Assign (Var x) (Var y)) cont)]
     [(Int n) (Seq (Assign (Var x) (Int n)) cont)]
-    [(Let y rhs body) (explicate_assign rhs y
-                                        (explicate_assign body x cont))]
+    [(Bool b) (Seq (Assign (Var x) (Bool b)) cont)]
+    [(Let y rhs body) (explicate_assign rhs y (explicate_assign body x cont))]
     [(Prim op es) (Seq (Assign (Var x) (Prim op es)) cont)]
+    [(If cnd thn els) 
+      (let ([c-block (create_block cont)])
+       (explicate_pred cnd 
+                       (explicate_assign thn x c-block)
+                       (explicate_assign els x c-block)))]
     [else #f]))
 
 (define (explicate-control p)
   ;; tests in var_test_12.rkt to var_test_14.rkt
+  ;; L_if tests in cond_test_12.rkt to cond_test_15.rkt
   (match p
     [(Program info e)
-     (CProgram info `((start . ,(explicate_tail e))))]))
+     (set! basic-blocks (make-hash))
+     (define start-tail (explicate_tail e))
+     (define blocks
+       (cons (cons 'start start-tail)
+             (hash->list basic-blocks)))
+     (CProgram info blocks)]))
 
+
+
+
+
+;;;;; explicate end
 (define (var-name-of a)
   (match a
     [(Var y) y]
@@ -557,15 +642,19 @@
 (define compiler-passes
   `(
      ;; Uncomment the following passes as you finish them.
+    ;;;  ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
+    ;;;  ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
+    ;;;  ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
+    ;;;  ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
+    ;;; ;;;  ("assign homes" ,assign-homes ,interp-x86-0)
+    ;;;  ("uncover live" ,uncover_live ,interp-x86-0)
+    ;;;  ("build interference graph" ,build-interference ,interp-x86-0)
+    ;;;  ("allocate registers" ,allocate-registers ,interp-x86-0)
+    ;;;  ("patch instructions" ,patch-instructions ,interp-x86-0)
+    ;;;  ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
+
      ("shrink" ,shrink ,interp-Lif ,type-check-Lif)
-     ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
-     ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
-     ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
-     ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
-    ;;;  ("assign homes" ,assign-homes ,interp-x86-0)
-     ("uncover live" ,uncover_live ,interp-x86-0)
-     ("build interference graph" ,build-interference ,interp-x86-0)
-     ("allocate registers" ,allocate-registers ,interp-x86-0)
-     ("patch instructions" ,patch-instructions ,interp-x86-0)
-     ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
+     ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)
+     ("remove complex opera*" ,remove-complex-opera* ,interp-Lif ,type-check-Lif)
+     ("explicate control" ,explicate-control ,interp-Cif ,type-check-Cif)
      ))
