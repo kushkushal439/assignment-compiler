@@ -2,6 +2,8 @@
 (require racket/set racket/stream)
 (require graph)
 (require racket/fixnum)
+;; need multigraph.rkt 
+(require "multigraph.rkt")
 (require "interp-Lint.rkt")
 (require "interp-Lvar.rkt")
 (require "interp-Lif.rkt")
@@ -268,10 +270,10 @@
 (define (select-stmt s)
   (match s
     [(Assign (Var x) (Prim (and op (or 'eq? '< '<= '> '>=)) (list a1 a2)))
-     (let ([cc (match op ['eq? 'e] ['< 'l] ['<= 'le] ['> 'g] ['>= 'ge])])
-       (list (Instr 'cmpq (list (select-arg a2) (select-arg a1)))
-             (Instr 'set (list cc (Reg 'al)))
-             (Instr 'movzbq (list (Reg 'al) (Var x)))))]
+      (let ([cc (match op ['eq? 'e] ['< 'l] ['<= 'le] ['> 'g] ['>= 'ge])])
+        (list (Instr 'cmpq (list (select-arg a2) (select-arg a1)))
+              (Instr 'set (list cc (ByteReg 'al)))
+              (Instr 'movzbq (list (ByteReg 'al) (Var x)))))]
 
     [(Assign (Var x) (Prim 'not (list a)))
      (if (and (var-name-of a) (eq? (var-name-of a) x))
@@ -355,14 +357,21 @@
 
 ;;; select end
 
-;;;;; liveness start (A3)
+
+;;;; liveness start (A4);;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define (arg-loc a)
   (match a
-    [(Imm _) (set)]
     [(Var x) (set (Var x))]
     [(Reg r) (set (Reg r))]
+    [(ByteReg r)
+     (set (Reg (match r
+                 [(or 'ah 'al) 'rax]
+                 [(or 'bh 'bl) 'rbx]
+                 [(or 'ch 'cl) 'rcx]
+                 [(or 'dh 'dl) 'rdx])))]
     [else (set)]))
+
 
 (define caller-saved-regs
   (set (Reg 'rax) (Reg 'rcx) (Reg 'rdx) (Reg 'rsi)
@@ -386,10 +395,14 @@
        ['subq (set-union (arg-loc (first args)) (arg-loc (second args)))]
        ['negq (arg-loc (first args))]
        ['pushq (arg-loc (first args))]
-       ['popq (set)]
-       [else #false])]
+       ['cmpq (set-union (arg-loc (first args)) (arg-loc (second args)))]
+       ['xorq (set-union (arg-loc (first args)) (arg-loc (second args)))]
+       ['set (set)]
+       ['movzbq (arg-loc (first args))]
+       [else (set)])]
     [(Callq _ arity) (call-arg-regs arity)]
     [(Jmp _) (set)]
+    [(JmpIf _ _) (set)]
     [(Retq) (set)]
     [else (set)]))
 
@@ -397,17 +410,43 @@
   (match instr
     [(Instr op args)
      (match op
-       ['movq   (arg-loc (second args))]
-       ['addq   (arg-loc (second args))]
-       ['subq   (arg-loc (second args))]
-       ['negq   (arg-loc (first args))]
-       ['pushq  (set)]
-       ['popq   (arg-loc (first args))]
-       [else    #false])]
+       ['movq (arg-loc (second args))]
+       ['addq (arg-loc (second args))]
+       ['subq (arg-loc (second args))]
+       ['negq (arg-loc (first args))]
+       ['popq (arg-loc (first args))]
+       ['xorq (arg-loc (second args))]
+       ['set (arg-loc (second args))] 
+       ['movzbq (arg-loc (second args))]
+       [else (set)])]
     [(Callq _ _) caller-saved-regs]
     [(Jmp _) (set)]
+    [(JmpIf _ _) (set)]
     [(Retq) (set)]
     [else (set)]))
+
+
+(define (analyze-block instrs label->live)
+  (let loop ([rev (reverse instrs)]
+             [cur (set)]
+             [acc '()])
+    (if (null? rev)
+        (values cur acc) ;; Return the block's live-before and the list of live-afters
+        (let* ([instr (car rev)])
+          (match instr
+            [(Jmp label)
+             (define target-live (hash-ref label->live label (set)))
+             (loop (cdr rev) target-live (cons target-live acc))]
+            [(JmpIf cc label)
+             (define target-live (hash-ref label->live label (set)))
+             (define nxt (set-union cur target-live))
+             (loop (cdr rev) nxt (cons nxt acc))]
+            [_
+             (define r (instr-R instr))
+             (define w (instr-W instr))
+             (define nxt (set-union r (set-subtract cur w)))
+             (loop (cdr rev) nxt (cons cur acc))])))))
+
 
 (define (live-after-list instrs)
   (let loop ([rev (reverse instrs)] [cur (set (Reg 'rax) (Reg 'rsp))] [acc '()])
@@ -422,36 +461,78 @@
 (define (uncover_live p)
   (match p
     [(X86Program info blocks)
+     (define cfg (multigraph (make-hash)))
+
+     (for ([b blocks])
+       (add-vertex! cfg (car b)))
+
+     (for ([b blocks])
+       (define u (car b))
+       (match (cdr b)
+         [(Block _ instrs)
+          (for ([inst instrs])
+            (match inst
+              [(Jmp v) 
+               (unless (eq? v 'conclusion) (add-directed-edge! cfg u v))]
+              [(JmpIf _ v) 
+               (unless (eq? v 'conclusion) (add-directed-edge! cfg u v))]
+              [_ (void)]))]))
+
+     (define tcfg (transpose cfg))
+     (define order (tsort tcfg))
+     (define label->live (make-hash))
+     (hash-set! label->live 'conclusion (set (Reg 'rax) (Reg 'rsp)))
+     (define new-blocks-alist (make-hash))
+     
+     ;; go in topo order
+     (for ([label order])
+       (define block (dict-ref blocks label #f))
+       (when block
+         (match block
+           [(Block binfo instrs)
+            (define-values (live-before live-afters) (analyze-block instrs label->live))
+            (hash-set! label->live label live-before)
+            (define new-binfo (dict-set binfo 'live-after live-afters))
+            (hash-set! new-blocks-alist label (Block new-binfo instrs))])))
+
      (define new-blocks
        (for/list ([b blocks])
-         (match b
-           [(cons label (Block binfo instrs))
-            (let* ([las (live-after-list instrs)]
-                   [new-binfo (dict-set binfo 'live-after las)])
-              (cons label (Block new-binfo instrs)))])))
+         (cons (car b) (hash-ref new-blocks-alist (car b)))))
+
      (X86Program info new-blocks)]))
 
-;; interfecne graph
 (define (build-interference p)
   (match p
     [(X86Program info blocks)
      (define G (undirected-graph '()))
+
+     (for ([r '(rax rcx rdx rsi rdi r8 r9 r10 r11 rbx r12 r13 r14 r15 rbp rsp)])
+       (add-vertex! G (Reg r)))
+
      (for ([b blocks])
        (match b
          [(cons label (Block binfo instrs))
           (define live-after-list (dict-ref binfo 'live-after))
+
+          (for ([live-set live-after-list])
+            (for ([v live-set])
+              (add-vertex! G v)))
+
           (for ([inst instrs]
                 [live-set live-after-list])
             (match inst
-              [(Instr 'movq (list s d))
-               (for ([v live-set])
-                 (unless (or (equal? v d) (equal? v s))
-                   (add-edge! G d v)))]
-              [else
-               (for ([d (instr-W inst)])
+              [(Instr (or 'movq 'movzbq) (list s d))
+               (for ([d-loc (arg-loc d)]) 
                  (for ([v live-set])
-                   (unless (equal? v d)
-                     (add-edge! G d v))))]))]))
+                   (unless (or (equal? v d-loc) 
+                               (set-member? (arg-loc s) v))
+                     (add-edge! G d-loc v))))]
+              [else
+               (for ([d-loc (instr-W inst)])
+                 (for ([v live-set])
+                   (unless (equal? v d-loc)
+                     (add-edge! G d-loc v))))]))]))
+                     
      (X86Program (dict-set info 'conflicts G) blocks)]))
 
 ;;; now need to cdo graph coloring, greedy max saturation first algorithm
@@ -568,42 +649,47 @@
         c )))
 
 
-;;; tests for uncover_live, build-interference, allocate registers in var_test_20 to var_test_24
 
 
-
-
-
+;;;; liveness end (A4);;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define (big-imm? a)
   (and (Imm? a)
        (> (abs (Imm-value a)) 65536)))
 
 (define (patch-arg op args)
-  (cond
-    [(equal? op 'negq) (list (Instr op args))]
-    [(<= (length args) 1) (list (Instr op args))]
-    ;; now length 2, check if both are of type deref
-    [(and (Deref? (car args)) (Deref? (cadr args)))
-     ;; now both are of type deref, sus hogaya should do type by type then
-     (list
-      (Instr 'movq (list (car args) (Reg 'r11)))
-      (Instr op (list (Reg 'r11) (cadr args))))]
-    [(and (big-imm? (car args)))
-    (list
-      (Instr 'movq (list (car args) (Reg 'r11)))
-      (Instr op (list (Reg 'r11) (cadr args))))]
+  (if (<= (length args) 1)
+      (list (Instr op args))
+      ;; else:
+      (let ([a1 (first args)]
+            [a2 (second args)])
+        (cond
+          [(and (eq? op 'movzbq) (Deref? a2))
+           (list (Instr 'movzbq (list a1 (Reg 'r11)))
+                 (Instr 'movq (list (Reg 'r11) a2)))] ;; r11 -> -4
 
-    [(and (big-imm? (cadr args)))
-    (list
-      (Instr 'movq (list (cadr args) (Reg 'r11)))
-      (Instr op (list (Reg 'r11) (car args))))]
-    [else (list (Instr op args))]))
+          [(and (eq? op 'cmpq) (Imm? a2))
+          (list (Instr 'movq (list a2 (Reg 'r11)))
+                (Instr op (list a1 (Reg 'r11))))]
+
+          [(and (Deref? a1) (Deref? a2))
+           (list (Instr 'movq (list a1 (Reg 'r11)))
+                 (Instr op (list (Reg 'r11) a2)))]
+
+          [(big-imm? a1)
+           (list (Instr 'movq (list a1 (Reg 'r11)))
+                 (Instr op (list (Reg 'r11) a2)))]
+
+          [(big-imm? a2)
+           (list (Instr 'movq (list a2 (Reg 'r11)))
+                 (Instr op (list a1 (Reg 'r11))))]
+          [else (list (Instr op args))]))))
 
 (define (patch-instr instr)
   (match instr
     [(Callq l n) (list (Callq l n))]
     [(Jmp l) (list (Jmp l))]
+    [(JmpIf cc l) (list (JmpIf cc l))]
     [(Retq) (list (Retq))]
     [(Instr 'movq (list s d))
      (if (equal? s d)
@@ -611,7 +697,6 @@
          (patch-arg 'movq (list s d)))]
     [(Instr op args) (patch-arg op args)]))
     
-
 (define (patch-block block)
   (match block
     [(Block info instrs)
@@ -628,6 +713,9 @@
      (X86Program info
        (for/list ([block-pair blocks])
          (cons (car block-pair) (patch-block (cdr block-pair)))))]))
+
+
+
 
 (define (prelude-and-conclusion p)
   (match p
@@ -669,21 +757,14 @@
 ;; must be named "compiler.rkt"
 (define compiler-passes
   `(
-     ;; Uncomment the following passes as you finish them.
-    ;;;  ("uniquify" ,uniquify ,interp_Lvar ,type-check-Lvar)
-    ;;;  ("remove complex opera*" ,remove-complex-opera* ,interp_Lvar ,type-check-Lvar)
-    ;;;  ("explicate control" ,explicate-control ,interp-Cvar ,type-check-Cvar)
-    ;;;  ("instruction selection" ,select-instructions ,interp-pseudo-x86-0)
-    ;;; ;;;  ("assign homes" ,assign-homes ,interp-x86-0)
-    ;;;  ("uncover live" ,uncover_live ,interp-x86-0)
-    ;;;  ("build interference graph" ,build-interference ,interp-x86-0)
-    ;;;  ("allocate registers" ,allocate-registers ,interp-x86-0)
-    ;;;  ("patch instructions" ,patch-instructions ,interp-x86-0)
-    ;;;  ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-0)
-
      ("shrink" ,shrink ,interp-Lif ,type-check-Lif)
      ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)
      ("remove complex opera*" ,remove-complex-opera* ,interp-Lif ,type-check-Lif)
      ("explicate control" ,explicate-control ,interp-Cif ,type-check-Cif)
      ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
+     ("uncover_live" ,uncover_live ,interp-pseudo-x86-1)
+     ("build interference graph" ,build-interference ,interp-x86-1)
+     ("allocate registers" ,allocate-registers ,interp-x86-1)
+     ("patch instructions" ,patch-instructions ,interp-x86-1)
+     ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-1)
      ))
