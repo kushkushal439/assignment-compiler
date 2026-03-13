@@ -7,13 +7,17 @@
 (require "interp-Lint.rkt")
 (require "interp-Lvar.rkt")
 (require "interp-Lif.rkt")
+(require "interp-Lwhile.rkt")
 (require "interp-Cvar.rkt")
 (require "interp-Cif.rkt")
+(require "interp-Cwhile.rkt")
 (require "interp.rkt")
 (require "type-check-Lvar.rkt")
 (require "type-check-Lif.rkt")
+(require "type-check-Lwhile.rkt")
 (require "type-check-Cvar.rkt")
 (require "type-check-Cif.rkt")
+(require "type-check-Cwhile.rkt")
 (require "utilities.rkt")
 (provide (all-defined-out))
 
@@ -76,9 +80,13 @@
     [(Bool b) (Bool b)]
     [(Int n)  (Int n)]
     [(Var x)  (Var x)]
+    [(Void) (Void)]
+    [(SetBang var rhs) (SetBang var (shrink-exp rhs))]
+    [(Begin es body) (Begin (map shrink-exp es) (shrink-exp body))]
+    [(WhileLoop cnd body) (WhileLoop (shrink-exp cnd) (shrink-exp body))]
     [else (error "shrink-exp" e)]))
 
-;; shrink : Lif -> Lif
+;; shrink : Lwhile -> Lwhile
 (define (shrink p)
   ;;; tests in cond_test_4.rkt to cond_test_7.rkt
   (match p
@@ -99,11 +107,19 @@
       [(If e1 e2 e3) 
        (If ((uniquify-exp env) e1)
            ((uniquify-exp env) e2)
-           ((uniquify-exp env) e3))])))
+           ((uniquify-exp env) e3))]
+      [(Void) (Void)]
+      [(SetBang x rhs)
+       (SetBang (dict-ref env x) ((uniquify-exp env) rhs))]
+      [(WhileLoop cnd body)
+       (WhileLoop ((uniquify-exp env) cnd) 
+                  ((uniquify-exp env) body))]
+      [(Begin es body)
+       (Begin (for/list ([e es]) ((uniquify-exp env) e))
+              ((uniquify-exp env) body))])))
 
-;; uniquify : Lif -> Lif
+;; uniquify : Lwhile -> Lwhile
 (define (uniquify p)
-  ;; tests in var_test_4.rkt to var_test_8.rkt
   (match p
     [(Program info e) (Program info ((uniquify-exp '()) e))]))
 
@@ -757,14 +773,17 @@
 ;; must be named "compiler.rkt"
 (define compiler-passes
   `(
-     ("shrink" ,shrink ,interp-Lif ,type-check-Lif)
-     ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)
-     ("remove complex opera*" ,remove-complex-opera* ,interp-Lif ,type-check-Lif)
-     ("explicate control" ,explicate-control ,interp-Cif ,type-check-Cif)
-     ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
-     ("uncover_live" ,uncover_live ,interp-pseudo-x86-1)
-     ("build interference graph" ,build-interference ,interp-x86-1)
-     ("allocate registers" ,allocate-registers ,interp-x86-1)
-     ("patch instructions" ,patch-instructions ,interp-x86-1)
-     ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-1)
+    ;;;  ("shrink" ,shrink ,interp-Lif ,type-check-Lif)
+    ;;;  ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)
+    ;;;  ("remove complex opera*" ,remove-complex-opera* ,interp-Lif ,type-check-Lif)
+    ;;;  ("explicate control" ,explicate-control ,interp-Cif ,type-check-Cif)
+    ;;;  ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
+    ;;;  ("uncover_live" ,uncover_live ,interp-pseudo-x86-1)
+    ;;;  ("build interference graph" ,build-interference ,interp-x86-1)
+    ;;;  ("allocate registers" ,allocate-registers ,interp-x86-1)
+    ;;;  ("patch instructions" ,patch-instructions ,interp-x86-1)
+    ;;;  ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-1)
+
+    ("shrink" ,shrink ,interp-Lwhile ,type-check-Lwhile)
+    ("uniquify" ,uniquify ,interp-Lwhile ,type-check-Lwhile)
      ))
