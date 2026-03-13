@@ -123,6 +123,72 @@
   (match p
     [(Program info e) (Program info ((uniquify-exp '()) e))]))
 
+
+;;;;;;;;; A6 uncover get
+
+(define (collect-set! e)
+  (match e
+    [(Var x) (set)]
+    [(Int n) (set)]
+    [(Bool b) (set)]
+    [(Void) (set)]
+    [(Let x rhs body)
+     (set-union (collect-set! rhs) (collect-set! body))]
+    [(SetBang var rhs)
+     (set-union (set var) (collect-set! rhs))]
+    [(Prim op es)
+     (foldl set-union (set) (map collect-set! es))]
+    [(If e1 e2 e3)
+     (set-union (collect-set! e1) 
+                (set-union (collect-set! e2) (collect-set! e3)))]
+    [(Begin es body)
+     (set-union (foldl set-union (set) (map collect-set! es))
+                (collect-set! body))]
+    [(WhileLoop cnd body)
+     (set-union (collect-set! cnd) (collect-set! body))]
+    [else (error "collect-set!: unhandled expression" e)]))
+
+
+(define ((uncover-get!-exp set!-vars) e)
+  (match e
+    [(Var x)
+     (if (set-member? set!-vars x)
+         (GetBang x)
+         (Var x))]
+    [(Int n) (Int n)]
+    [(Bool b) (Bool b)]
+    [(Void) (Void)]
+    [(Let x rhs body)
+     (Let x 
+          ((uncover-get!-exp set!-vars) rhs) 
+          ((uncover-get!-exp set!-vars) body))]
+    [(SetBang var rhs)
+     (SetBang var ((uncover-get!-exp set!-vars) rhs))]
+    [(Prim op es)
+     (Prim op (map (uncover-get!-exp set!-vars) es))]
+    [(If e1 e2 e3)
+     (If ((uncover-get!-exp set!-vars) e1) 
+         ((uncover-get!-exp set!-vars) e2) 
+         ((uncover-get!-exp set!-vars) e3))]
+    [(Begin es body)
+     (Begin (map (uncover-get!-exp set!-vars) es) 
+            ((uncover-get!-exp set!-vars) body))]
+    [(WhileLoop cnd body)
+     (WhileLoop ((uncover-get!-exp set!-vars) cnd) 
+                ((uncover-get!-exp set!-vars) body))]
+    [else (error "uncover-get!-exp: unhandled expression" e)]))
+
+;; uncover-get! : LWhile -> LWhile
+(define (uncover-get! p)
+  (match p
+    [(Program info e)
+     (define set!-vars (collect-set! e))
+     (Program info ((uncover-get!-exp set!-vars) e))]))
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;; uncoverget end
+
+
 (define (atomic? e)
   (match e
     [(Int _) #t]
@@ -786,4 +852,5 @@
 
     ("shrink" ,shrink ,interp-Lwhile ,type-check-Lwhile)
     ("uniquify" ,uniquify ,interp-Lwhile ,type-check-Lwhile)
+    ("uncover-get!" ,uncover-get! ,interp-Lwhile ,type-check-Lwhile)
      ))
