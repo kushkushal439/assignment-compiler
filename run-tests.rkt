@@ -4,8 +4,11 @@
 (require "utilities.rkt")
 (require "interp-Lvar.rkt")
 (require "interp-Lif.rkt")
+(require "interp-Lwhile.rkt")
 (require "type-check-Lif.rkt")
+(require "type-check-Lwhile.rkt")
 (require "interp-Cvar.rkt")
+(require "interp-Cwhile.rkt")
 (require "interp.rkt")
 (require "compiler.rkt")
 ;(debug-level 1)
@@ -28,9 +31,11 @@
 
 ;; The following tests the intermediate-language outputs of the passes.
 ;;; (interp-tests "var" #f compiler-passes interp_Lvar "var_test" (tests-for "var"))
-(interp-tests "cond" #f compiler-passes interp-Lif "cond_test" (tests-for "cond"))
+;;; (interp-tests "cond" #f compiler-passes interp-Lif "cond_test" (tests-for "cond"))
+(interp-tests "while" #f compiler-passes interp-Lwhile "while_test" (tests-for "while"))
+
 
 ;; Uncomment the following when all the passes are complete to
 ;; test the final x86 code. 
 ;;; (compiler-tests "var" #f compiler-passes "var_test" (tests-for "var"))
-(compiler-tests "cond" #f compiler-passes "cond_test" (tests-for "cond"))
+;;; (compiler-tests "cond" #f compiler-passes "cond_test" (tests-for "cond"))
