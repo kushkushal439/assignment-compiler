@@ -194,6 +194,7 @@
     [(Int _) #t]
     [(Var _) #t]
     [(Bool _) #t]
+    [(Void) #t]
     [_ #f]))
 
 (define (wrap bindings body)
@@ -215,6 +216,16 @@
     [(Int _) e]
     [(Var _) e]
     [(Bool _) e]
+    [(Void) e]
+
+    [(GetBang _) e]
+    [(SetBang x rhs)
+     (SetBang x (rco_exp rhs))]
+    [(Begin es body)
+     (Begin (map rco_exp es) (rco_exp body))]
+    [(WhileLoop cnd body)
+     (WhileLoop (rco_exp cnd) (rco_exp body))]
+
     [(If e1 e2 e3) (If (rco_exp e1) (rco_exp e2) (rco_exp e3))]
     [(Let x rhs body)
      (Let x (rco_exp rhs)
@@ -229,16 +240,12 @@
                    (cons a atoms)
                    (append bindings bs)))))]))
 
-;; remove-complex-opera* : Lif -> Lif^mon
+;; remove-complex-opera* : LWhile -> LWhile^mon
 (define (remove-complex-opera* p)
-  ;; tests in var_test_9.rkt to var_test_11.rkt
-  ;; cond tests in cond_test_8.rkt to cond_test_11.rkt
    (match p
     [(Program info e) (Program info (rco_exp e))]))
 
-
-;; explicate start
-
+;; explicate start (A6)
 
 ;;; global store for blocks
 (define basic-blocks (make-hash))
@@ -250,6 +257,43 @@
      (let ([label (gensym 'block)])
        (hash-set! basic-blocks label tail)
        (Goto label))]))
+
+(define (explicate_effect e cont)
+  (match e
+    [(Var _) cont]
+    [(Int _) cont]
+    [(Bool _) cont]
+    [(Void) cont]
+    [(GetBang _) cont]
+    [(Prim op es)
+     (if (eq? op 'read)
+         (Seq (Prim 'read '()) cont)
+         cont)]
+    [(Let x rhs body) 
+     (explicate_assign rhs x (explicate_effect body cont))]
+    [(SetBang var rhs) 
+     (explicate_assign rhs var cont)]
+    [(If cnd thn els)
+     (let ([cont-block (create_block cont)])
+       (explicate_pred cnd
+                       (explicate_effect thn cont-block)
+                       (explicate_effect els cont-block)))]
+    [(Begin es body)
+     (foldr (lambda (expr acc) (explicate_effect expr acc))
+            (explicate_effect body cont)
+            es)]
+    [(WhileLoop cnd body)
+     (let* ([loop-label (gensym 'loop)]
+            [loop-goto (Goto loop-label)]
+            [body-code (explicate_effect body loop-goto)]
+            [body-block (create_block body-code)]
+            [cont-block (create_block cont)]
+            [loop-code (explicate_pred cnd body-block cont-block)])
+       (hash-set! basic-blocks loop-label loop-code)
+       loop-goto)]
+       
+    [else (error "explicate_effect: unhandled expression" e)]))
+
 
 (define (explicate_pred cnd thn els)
   (match cnd
@@ -264,7 +308,6 @@
     [(Prim op es)
      (match op
        ['not (explicate_pred (car es) els thn)]
-
        [(or 'eq? '< '<= '> '>=)
         (let ([thn-block (create_block thn)]
               [els-block (create_block els)])
@@ -283,26 +326,51 @@
             (explicate_pred false-branch thn-goto els-goto)))]
     [(Bool b)
      (if b thn els)]
+       
+    [(GetBang x)
+     (let ([thn-block (create_block thn)]
+           [els-block (create_block els)])
+       (IfStmt (Prim 'eq? (list (Var x) (Bool #t))) thn-block els-block))]
+
+    [(Begin es body)
+     (foldr (lambda (expr acc) (explicate_effect expr acc))
+            (explicate_pred body thn els)
+            es)]
     
     [else (error "explicate_pred: unhandled condition" cnd)]))
+
 
 (define (explicate_tail e)
   (match e
     [(Var x) (Return (Var x))]
     [(Int n) (Return (Int n))]
     [(Bool b) (Return (Bool b))]
+    [(Void) (Return (Void))]
     [(Let x rhs body)
-     (explicate_assign rhs x (explicate_tail body))] ;; other case handled by this
+     (explicate_assign rhs x (explicate_tail body))]
     [(Prim op es) (Return (Prim op es))]
     [(If cnd thn els) 
       (explicate_pred cnd (explicate_tail thn) (explicate_tail els))]
+
+    [(GetBang x) (Return (Var x))]
+    [(SetBang var rhs)
+     (explicate_assign rhs var (Return (Void)))]
+    [(Begin es body)
+     (foldr (lambda (expr acc) (explicate_effect expr acc))
+            (explicate_tail body)
+            es)]
+    [(WhileLoop cnd body)
+     (explicate_effect e (Return (Void)))]
+
     [else #f]))
+
 
 (define (explicate_assign e x cont)
   (match e
     [(Var y) (Seq (Assign (Var x) (Var y)) cont)]
     [(Int n) (Seq (Assign (Var x) (Int n)) cont)]
     [(Bool b) (Seq (Assign (Var x) (Bool b)) cont)]
+    [(Void) (Seq (Assign (Var x) (Void)) cont)]
     [(Let y rhs body) (explicate_assign rhs y (explicate_assign body x cont))]
     [(Prim op es) (Seq (Assign (Var x) (Prim op es)) cont)]
     [(If cnd thn els) 
@@ -310,12 +378,20 @@
        (explicate_pred cnd 
                        (explicate_assign thn x c-block)
                        (explicate_assign els x c-block)))]
-    [else #f]))
+                       
+    [(GetBang y) (Seq (Assign (Var x) (Var y)) cont)]
+    [(SetBang var rhs)
+     (explicate_assign rhs var (Seq (Assign (Var x) (Void)) cont))]
+    [(Begin es body)
+     (foldr (lambda (expr acc) (explicate_effect expr acc))
+            (explicate_assign body x cont) es)]
+    [(WhileLoop cnd body)
+     (explicate_effect e (Seq (Assign (Var x) (Void)) cont))]
+     
+    [else (error "explicate_assign unhandled" e)]))
 
-;; explicate-control : Lif^mon -> Cif
+;; explicate-control : Lwhile^mon -> Cwhile
 (define (explicate-control p)
-  ;; tests in var_test_12.rkt to var_test_14.rkt
-  ;; L_if tests in cond_test_12.rkt to cond_test_15.rkt
   (match p
     [(Program info e)
      (set! basic-blocks (make-hash))
@@ -325,8 +401,7 @@
              (hash->list basic-blocks)))
      (CProgram info blocks)]))
 
-
-;;;;; explicate end
+;;;;;;;;;;;;;;;;;;;;;;
 
 
 
@@ -347,10 +422,14 @@
     [(Var x) (Var x)]
     [(Bool #t) (Imm 1)]
     [(Bool #f) (Imm 0)]
+    [(Void) (Imm 0)]
     [else (error "select-arg: non-atomic" e)]))
 
 (define (select-stmt s)
   (match s
+
+    [(Prim 'read '()) (list (Callq 'read_int 0))]
+
     [(Assign (Var x) (Prim (and op (or 'eq? '< '<= '> '>=)) (list a1 a2)))
       (let ([cc (match op ['eq? 'e] ['< 'l] ['<= 'le] ['> 'g] ['>= 'ge])])
         (list (Instr 'cmpq (list (select-arg a2) (select-arg a1)))
@@ -408,6 +487,10 @@
     [(Return (Bool b))
      (list (Instr 'movq (list (select-arg (Bool b)) (Reg 'rax)))
            (Jmp 'conclusion))]
+
+    [(Return (Void))
+        (list (Instr 'movq (list (Imm 0) (Reg 'rax)))
+              (Jmp 'conclusion))]
 
 
     [(Return (Prim '+ (list a1 a2)))
@@ -853,4 +936,7 @@
     ("shrink" ,shrink ,interp-Lwhile ,type-check-Lwhile)
     ("uniquify" ,uniquify ,interp-Lwhile ,type-check-Lwhile)
     ("uncover-get!" ,uncover-get! ,interp-Lwhile ,type-check-Lwhile)
+    ("remove complex opera*" ,remove-complex-opera* ,interp-Lwhile ,type-check-Lwhile)
+    ("explicate control" ,explicate-control ,interp-Cwhile ,type-check-Cwhile)
+    ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
      ))
