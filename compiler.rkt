@@ -178,7 +178,7 @@
                 ((uncover-get!-exp set!-vars) body))]
     [else (error "uncover-get!-exp: unhandled expression" e)]))
 
-;; uncover-get! : LWhile -> LWhile
+;; uncover-get! : Lwhile -> Lwhile
 (define (uncover-get! p)
   (match p
     [(Program info e)
@@ -240,7 +240,7 @@
                    (cons a atoms)
                    (append bindings bs)))))]))
 
-;; remove-complex-opera* : LWhile -> LWhile^mon
+;; remove-complex-opera* : Lwhile -> Lwhile^mon
 (define (remove-complex-opera* p)
    (match p
     [(Program info e) (Program info (rco_exp e))]))
@@ -512,7 +512,7 @@
      (append (select-stmt s)
              (select-tail tail))]))
 
-;; select-instructions : Cif -> x86if
+;; select-instructions : Cwhile -> x86while
 (define (select-instructions p)
   (match p
     [(CProgram info blocks)
