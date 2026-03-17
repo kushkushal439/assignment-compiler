@@ -39,3 +39,4 @@
 ;; test the final x86 code. 
 ;;; (compiler-tests "var" #f compiler-passes "var_test" (tests-for "var"))
 ;;; (compiler-tests "cond" #f compiler-passes "cond_test" (tests-for "cond"))
+(compiler-tests "while" #f compiler-passes "while_test" (tests-for "while"))

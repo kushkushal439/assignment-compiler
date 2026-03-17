@@ -523,7 +523,7 @@
 ;;; select end
 
 
-;;;; liveness start (A4);;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;; liveness start (A7);;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define (arg-loc a)
   (match a
@@ -591,21 +591,18 @@
     [else (set)]))
 
 
-(define (analyze-block instrs label->live)
+(define (analyze-block instrs live-after)
   (let loop ([rev (reverse instrs)]
-             [cur (set)]
+             [cur live-after]
              [acc '()])
     (if (null? rev)
-        (values cur acc) ;; Return the block's live-before and the list of live-afters
+        (values cur acc)
         (let* ([instr (car rev)])
           (match instr
             [(Jmp label)
-             (define target-live (hash-ref label->live label (set)))
-             (loop (cdr rev) target-live (cons target-live acc))]
+             (loop (cdr rev) cur (cons cur acc))]
             [(JmpIf cc label)
-             (define target-live (hash-ref label->live label (set)))
-             (define nxt (set-union cur target-live))
-             (loop (cdr rev) nxt (cons nxt acc))]
+             (loop (cdr rev) cur (cons cur acc))]
             [_
              (define r (instr-R instr))
              (define w (instr-W instr))
@@ -623,6 +620,35 @@
                [nxt (set-union r (set-subtract cur w))])
           (loop (cdr rev) nxt (cons cur acc))))))
 
+
+(define (analyze_dataflow G transfer bottom join)
+  (define initial-state
+    (for/fold ([h (hash)]) ([v (get-vertices G)])
+      (hash-set h v bottom)))
+
+  (define initial-worklist (list->set (get-vertices G)))
+  
+  (let loop ([wl initial-worklist]
+             [state initial-state])
+    (if (set-empty? wl) state
+        ;; else
+        (let* ([u (set-first wl)]
+               [rest-wl (set-rest wl)]
+               [preds-in-G (get-neighbors (transpose G) u)]
+
+               [in-state (for/fold ([acc bottom]) ([p preds-in-G])
+                           (join acc (hash-ref state p bottom)))]
+                           
+               [old-out (hash-ref state u bottom)]
+               [new-out (transfer u in-state)])
+               
+          (if (equal? old-out new-out)
+              (loop rest-wl state)
+              (let ([succs-in-G (get-neighbors G u)])
+                (loop (set-union rest-wl (list->set succs-in-G))
+                      (hash-set state u new-out))))))))
+
+
 (define (uncover_live p)
   (match p
     [(X86Program info blocks)
@@ -630,35 +656,34 @@
 
      (for ([b blocks])
        (add-vertex! cfg (car b)))
-
+     (add-vertex! cfg 'conclusion) 
      (for ([b blocks])
        (define u (car b))
        (match (cdr b)
          [(Block _ instrs)
           (for ([inst instrs])
             (match inst
-              [(Jmp v) 
-               (unless (eq? v 'conclusion) (add-directed-edge! cfg u v))]
-              [(JmpIf _ v) 
-               (unless (eq? v 'conclusion) (add-directed-edge! cfg u v))]
+              [(Jmp v) (add-directed-edge! cfg u v)]
+              [(JmpIf _ v) (add-directed-edge! cfg u v)]
               [_ (void)]))]))
 
      (define tcfg (transpose cfg))
-     (define order (tsort tcfg))
-     (define label->live (make-hash))
-     (hash-set! label->live 'conclusion (set (Reg 'rax) (Reg 'rsp)))
      (define new-blocks-alist (make-hash))
-     
-     ;; go in topo order
-     (for ([label order])
-       (define block (dict-ref blocks label #f))
-       (when block
-         (match block
-           [(Block binfo instrs)
-            (define-values (live-before live-afters) (analyze-block instrs label->live))
-            (hash-set! label->live label live-before)
-            (define new-binfo (dict-set binfo 'live-after live-afters))
-            (hash-set! new-blocks-alist label (Block new-binfo instrs))])))
+
+     (define (transfer label live-after)
+       (if (eq? label 'conclusion)
+           (set (Reg 'rax) (Reg 'rsp))
+
+           (match (dict-ref blocks label #f)
+             [(Block binfo instrs)
+              (define-values (new-live-before live-afters) 
+                (analyze-block instrs live-after))
+              (define new-binfo (dict-set binfo 'live-after live-afters))
+              (hash-set! new-blocks-alist label (Block new-binfo instrs))
+              new-live-before]
+             [#f (set)])))
+
+     (analyze_dataflow tcfg transfer (set) set-union)
 
      (define new-blocks
        (for/list ([b blocks])
@@ -816,7 +841,7 @@
 
 
 
-;;;; liveness end (A4);;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;; liveness end (A7);;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define (big-imm? a)
   (and (Imm? a)
@@ -939,4 +964,9 @@
     ("remove complex opera*" ,remove-complex-opera* ,interp-Lwhile ,type-check-Lwhile)
     ("explicate control" ,explicate-control ,interp-Cwhile ,type-check-Cwhile)
     ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
+     ("uncover_live" ,uncover_live ,interp-pseudo-x86-1)
+     ("build interference graph" ,build-interference ,interp-x86-1)
+     ("allocate registers" ,allocate-registers ,interp-x86-1)
+     ("patch instructions" ,patch-instructions ,interp-x86-1)
+     ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-1)
      ))
