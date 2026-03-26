@@ -4,7 +4,6 @@
       (while (< i 5)
         (let ([j 0])
           (begin
-            ;; Inner loop depends on outer loop's variable 'i'
             (while (< j i)
               (begin
                 (set! sum (+ sum j))
