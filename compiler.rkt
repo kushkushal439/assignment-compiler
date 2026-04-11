@@ -8,16 +8,21 @@
 (require "interp-Lvar.rkt")
 (require "interp-Lif.rkt")
 (require "interp-Lwhile.rkt")
+(require "interp-Lvec.rkt")
+;;; (require "interp-Lalloc.rkt")
 (require "interp-Cvar.rkt")
 (require "interp-Cif.rkt")
 (require "interp-Cwhile.rkt")
+(require "interp-Cvec.rkt")
 (require "interp.rkt")
 (require "type-check-Lvar.rkt")
 (require "type-check-Lif.rkt")
 (require "type-check-Lwhile.rkt")
+(require "type-check-Lvec.rkt")
 (require "type-check-Cvar.rkt")
 (require "type-check-Cif.rkt")
 (require "type-check-Cwhile.rkt")
+(require "type-check-Cvec.rkt")
 (require "utilities.rkt")
 (provide (all-defined-out))
 
@@ -67,6 +72,9 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; HW Passes
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;;; select_instructions, build_interference, allocate_registers, prelude_and_conclusion
+
 
 (define (shrink-exp e)
   (match e
@@ -189,6 +197,65 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;; uncoverget end
 
 
+;;;;;;;;;;;;;;;;;; expose allocation A8
+(define (expose-alloc-exp e)
+  (match e
+    [(HasType (Prim 'vector es) type)
+     (define len (length es))
+     (define bytes (+ 8 (* 8 len)))
+     (define xs (for/list ([_ es]) (gensym 'vecinit)))
+     (define alloc-var (gensym 'alloc))
+     ;; recurse
+     (define es* (map expose-alloc-exp es))
+
+     (define init-body
+       (let loop ([vars xs] [i 0])
+         (if (null? vars)
+             (Var alloc-var)
+             (Let (gensym '_)
+                  (Prim 'vector-set! (list (Var alloc-var) (Int i) (Var (car vars))))
+                  (loop (cdr vars) (add1 i))))))
+
+     (define alloc-let
+       (Let alloc-var (Allocate len type) init-body))
+
+     (define gc-check
+       (Let (gensym '_)
+            (If (Prim '< (list (Prim '+ (list (GlobalValue 'free_ptr) (Int bytes)))
+                               (GlobalValue 'fromspace_end)))
+                (Void)
+                (Collect bytes))
+            alloc-let))
+
+     (foldr (lambda (x expr acc) (Let x expr acc))
+            gc-check
+            xs
+            es*)]
+
+    [(HasType e t) (HasType (expose-alloc-exp e) t)]
+
+
+    [(Let x rhs body) (Let x (expose-alloc-exp rhs) (expose-alloc-exp body))]
+    [(If c t e-f) (If (expose-alloc-exp c) (expose-alloc-exp t) (expose-alloc-exp e-f))]
+    [(Begin es body) (Begin (map expose-alloc-exp es) (expose-alloc-exp body))]
+    [(WhileLoop c b) (WhileLoop (expose-alloc-exp c) (expose-alloc-exp b))]
+    [(SetBang x rhs) (SetBang x (expose-alloc-exp rhs))]
+    [(Prim op es) (Prim op (map expose-alloc-exp es))]
+    [(GetBang x) (GetBang x)]
+    [(Var x) (Var x)]
+    [(Int n) (Int n)]
+    [(Bool b) (Bool b)]
+    [(Void) (Void)]
+    
+    [else (error "expose-allocation unhandled:" e)]))
+
+;; expose-allocation : LTup -> LAlloc
+(define (expose-allocation p)
+  (match p
+    [(Program info e) (Program info (expose-alloc-exp e))]))
+
+
+
 (define (atomic? e)
   (match e
     [(Int _) #t]
@@ -217,6 +284,10 @@
     [(Var _) e]
     [(Bool _) e]
     [(Void) e]
+
+    [(GlobalValue x) e]
+    [(Allocate len type) e]
+    [(Collect bytes) e]
 
     [(GetBang _) e]
     [(SetBang x rhs)
@@ -265,10 +336,18 @@
     [(Bool _) cont]
     [(Void) cont]
     [(GetBang _) cont]
+
+
+    [(GlobalValue _) cont]
+    [(Allocate _ _) cont]
+    [(Collect bytes) (Seq (Collect bytes) cont)]
+
     [(Prim op es)
-     (if (eq? op 'read)
-         (Seq (Prim 'read '()) cont)
+     ;; vector-set! is a side-effect! We must sequence it.
+     (if (or (eq? op 'read) (eq? op 'vector-set!))
+         (Seq (Prim op es) cont)
          cont)]
+         
     [(Let x rhs body) 
      (explicate_assign rhs x (explicate_effect body cont))]
     [(SetBang var rhs) 
@@ -318,12 +397,14 @@
               [els-block (create_block els)])
           (Seq (Assign (Var tmp) (Prim op es))
                (IfStmt (Prim 'eq? (list (Var tmp) (Bool #t))) thn-block els-block)))])]
+               
     [(If cond true-branch false-branch)
      (let ([thn-goto (create_block thn)]
            [els-goto (create_block els)])
           (explicate_pred cond 
             (explicate_pred true-branch thn-goto els-goto)
             (explicate_pred false-branch thn-goto els-goto)))]
+            
     [(Bool b)
      (if b thn els)]
        
@@ -346,6 +427,12 @@
     [(Int n) (Return (Int n))]
     [(Bool b) (Return (Bool b))]
     [(Void) (Return (Void))]
+
+
+    [(GlobalValue name) (Return (GlobalValue name))]
+    [(Allocate len type) (Return (Allocate len type))]
+    [(Collect bytes) (Seq (Collect bytes) (Return (Void)))]
+
     [(Let x rhs body)
      (explicate_assign rhs x (explicate_tail body))]
     [(Prim op es) (Return (Prim op es))]
@@ -371,6 +458,12 @@
     [(Int n) (Seq (Assign (Var x) (Int n)) cont)]
     [(Bool b) (Seq (Assign (Var x) (Bool b)) cont)]
     [(Void) (Seq (Assign (Var x) (Void)) cont)]
+
+
+    [(GlobalValue name) (Seq (Assign (Var x) (GlobalValue name)) cont)]
+    [(Allocate len type) (Seq (Assign (Var x) (Allocate len type)) cont)]
+    [(Collect bytes) (Seq (Collect bytes) (Seq (Assign (Var x) (Void)) cont))]
+
     [(Let y rhs body) (explicate_assign rhs y (explicate_assign body x cont))]
     [(Prim op es) (Seq (Assign (Var x) (Prim op es)) cont)]
     [(If cnd thn els) 
@@ -390,7 +483,7 @@
      
     [else (error "explicate_assign unhandled" e)]))
 
-;; explicate-control : Lwhile^mon -> Cwhile
+;; explicate-control : LAlloc^mon -> CTup
 (define (explicate-control p)
   (match p
     [(Program info e)
@@ -416,6 +509,23 @@
     [(Var y) y]
     [else #f]))
 
+
+(define (compute-tag type)
+  (match type
+    [`(Vector ,ts ...)
+     (define len (length ts))
+     ;; Build the pointer mask (Bits 7-63). 1 means pointer, 0 means raw data.
+     (define ptr-mask
+       (for/fold ([mask 0]) ([t ts] [i (in-naturals)])
+         (match t
+           [`(Vector ,_ ...) (bitwise-ior mask (arithmetic-shift 1 i))]
+           [_ mask])))
+     ;; Combine: Bit 0 is 1 (forwarding status), Bits 1-6 are length, Bits 7-63 are mask
+     (bitwise-ior 1 
+                  (arithmetic-shift len 1) 
+                  (arithmetic-shift ptr-mask 7))]
+    [_ (error "compute-tag: expected Vector type, got" type)]))
+
 (define (select-arg e)
   (match e
     [(Int n) (Imm n)]
@@ -427,6 +537,39 @@
 
 (define (select-stmt s)
   (match s
+    [(Assign (Var x) (GlobalValue label))
+     (list (Instr 'movq (list (Global label) (Var x))))]
+
+    [(Assign (Var x) (Allocate len type))
+     (let ([tag (compute-tag type)])
+       (list (Instr 'movq (list (Global 'free_ptr) (Reg 'rax)))
+             (Instr 'addq (list (Imm (* 8 (+ len 1))) (Global 'free_ptr)))
+             (Instr 'movq (list (Imm tag) (Deref 'rax 0)))
+             (Instr 'movq (list (Reg 'rax) (Var x)))))]
+
+    [(Assign (Var x) (Prim 'vector-ref (list tup (Int n))))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
+           (Instr 'movq (list (Deref 'rax (* 8 (+ n 1))) (Var x))))]
+
+    [(Assign (Var x) (Prim 'vector-set! (list tup (Int n) rhs)))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
+           (Instr 'movq (list (select-arg rhs) (Deref 'rax (* 8 (+ n 1)))))
+           (Instr 'movq (list (Imm 0) (Var x))))]
+
+    [(Assign (Var x) (Prim 'vector-length (list tup)))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
+           (Instr 'movq (list (Deref 'rax 0) (Var x)))
+           (Instr 'sarq (list (Imm 1) (Var x)))
+           (Instr 'andq (list (Imm 63) (Var x))))]
+
+    [(Prim 'vector-set! (list tup (Int n) rhs))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
+           (Instr 'movq (list (select-arg rhs) (Deref 'rax (* 8 (+ n 1))))))]
+
+    [(Collect bytes)
+     (list (Instr 'movq (list (Reg 'r15) (Reg 'rdi)))
+           (Instr 'movq (list (Imm bytes) (Reg 'rsi)))
+           (Callq 'collect 2))]
 
     [(Prim 'read '()) (list (Callq 'read_int 0))]
 
@@ -469,6 +612,35 @@
 
 (define (select-tail t)
   (match t
+
+    [(Return (GlobalValue label))
+     (list (Instr 'movq (list (Global label) (Reg 'rax)))
+           (Jmp 'conclusion))]
+
+    [(Return (Allocate len type))
+     (let ([tag (compute-tag type)])
+       (list (Instr 'movq (list (Global 'free_ptr) (Reg 'rax))) 
+             (Instr 'addq (list (Imm (* 8 (+ len 1))) (Global 'free_ptr)))
+             (Instr 'movq (list (Imm tag) (Deref 'rax 0)))
+             (Jmp 'conclusion)))]
+
+    [(Return (Prim 'vector-ref (list tup (Int n))))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
+           (Instr 'movq (list (Deref 'rax (* 8 (+ n 1))) (Reg 'rax)))
+           (Jmp 'conclusion))]
+
+    [(Return (Prim 'vector-set! (list tup (Int n) rhs)))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
+           (Instr 'movq (list (select-arg rhs) (Deref 'rax (* 8 (+ n 1)))))
+           (Instr 'movq (list (Imm 0) (Reg 'rax)))
+           (Jmp 'conclusion))]
+
+    [(Return (Prim 'vector-length (list tup)))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
+           (Instr 'movq (list (Deref 'rax 0) (Reg 'rax)))
+           (Instr 'sarq (list (Imm 1) (Reg 'rax)))
+           (Instr 'andq (list (Imm 63) (Reg 'rax)))
+           (Jmp 'conclusion))]
 
     [(Goto label) (list (Jmp label))]
 
@@ -516,7 +688,8 @@
 (define (select-instructions p)
   (match p
     [(CProgram info blocks)
-     (X86Program info
+     (define new-info (dict-set info 'num-root-spills 0))
+     (X86Program new-info
       (for/list ([b blocks])
         (cons (car b) (Block '() (select-tail (cdr b))))))]))
 
@@ -695,6 +868,14 @@
   (match p
     [(X86Program info blocks)
      (define G (undirected-graph '()))
+     (define locals-types (dict-ref info 'locals-types '()))
+      (define (is-tuple-type? var)
+        (match var
+          [(Var x)
+          (match (dict-ref locals-types x #f)
+            [(cons 'Vector _) #t]
+            [_ #f])]
+          [_ #f]))
 
      (for ([r '(rax rcx rdx rsi rdi r8 r9 r10 r11 rbx r12 r13 r14 r15 rbp rsp)])
        (add-vertex! G (Reg r)))
@@ -717,6 +898,17 @@
                    (unless (or (equal? v d-loc) 
                                (set-member? (arg-loc s) v))
                      (add-edge! G d-loc v))))]
+
+              [(Callq _ _)
+               (for ([v live-set])
+                 (when (is-tuple-type? v)
+                   (for ([r '(rbx r12 r13 r14)])
+                     (add-edge! G v (Reg r)))))
+               (for ([d-loc (instr-W inst)])
+                 (for ([v live-set])
+                   (unless (equal? v d-loc)
+                     (add-edge! G d-loc v))))]
+
               [else
                (for ([d-loc (instr-W inst)])
                  (for ([v live-set])
@@ -750,16 +942,62 @@
      (Instr op (map (lambda (a) (convert-arg-color a colors)) args))]
     [else i]))
 
-(define (apply-colors info blocks colors)
-  (define max-color (for/fold ([m 0]) ([c (hash-values colors)]) (max m c)))
-  (define extra (max 0 (- max-color 10)))
-  (define stack-space (align16 (* 8 extra)))
-  (define new-info (dict-set info 'stack-space stack-space))
+(define (apply-colors info blocks colors locals-types)
+  (define (is-tuple-type? var)
+    (match var
+      [(Var x)
+      (match (dict-ref locals-types x #f)
+        [(cons 'Vector _) #t]
+        [_ #f])]
+      [_ #f]))
+
+  (define (convert-arg-color a)
+    (match a
+      [(Var x)
+       (define c (hash-ref colors a))
+       (cond
+         [(<= 0 c 10)
+          (Reg (match c
+                 [0 'rcx] [1 'rdx] [2 'rsi] [3 'rdi] [4 'r8] [5 'r9] 
+                 [6 'r10] [7 'rbx] [8 'r12] [9 'r13] [10 'r14]))]
+         [(>= c 11)
+          (if (is-tuple-type? a)
+              (let ([offset (* -8 (- c 10))])
+                (Deref 'r15 offset))
+              (let ([extra (* -8 (- c 10))])
+                (Deref 'rbp extra)))]
+         [else
+          (Reg (match c [-1 'rax] [-2 'rsp] [-3 'rbp] [-4 'r11] [-5 'r15]))])]
+      [else a]))
+
+  ;; Count how many variables went to each stack
+  (define max-color-regular -1)
+  (define max-color-root -1)
+  (for ([(v c) (in-hash colors)])
+    (when (>= c 11)
+      (if (is-tuple-type? v)
+          (set! max-color-root (max max-color-root c))
+          (set! max-color-regular (max max-color-regular c)))))
+
+  (define root-spills (if (>= max-color-root 11) (+ 1 (- max-color-root 11)) 0))
+  (define regular-spills (if (>= max-color-regular 11) (+ 1 (- max-color-regular 11)) 0))
+  
+  (define stack-space (align16 (* 8 regular-spills)))
+  (define new-info (dict-set* info 
+                              'stack-space stack-space
+                              'num-root-spills root-spills))
+                              
   (define new-blocks
     (for/list ([b blocks])
       (match b
         [(cons label (Block binfo instrs))
-         (define new-instrs (map (lambda (i) (convert-instr-color i colors)) instrs))
+         (define new-instrs
+           (map (lambda (i)
+                  (match i
+                    [(Instr op args)
+                     (Instr op (map convert-arg-color args))]
+                    [else i]))
+                instrs))
          (cons label (Block binfo new-instrs))])))
          
   (X86Program new-info new-blocks))
@@ -771,6 +1009,7 @@
      (define G (dict-ref info 'conflicts))
      (define initial-saturation (make-hash))
      (define initial-colors (make-hash))
+     (define locals-types (dict-ref info 'locals-types '()))
 
      (define (reg->color r)
        (match r
@@ -778,13 +1017,13 @@
          ['r10 6] ['rbx 7] ['r12 8] ['r13 9] ['r14 10]
          ['rax -1] ['rsp -2] ['rbp -3] ['r11 -4] ['r15 -5]
          [else (error "Unknown register" r)]))
+         
      ;; mark which are registers
      (for ([u (get-vertices G)])
        (match u
          [(Reg r) 
           (define c (reg->color r))
           (hash-set! initial-colors u c)
-          ;; update neighbors
           (for ([v (get-neighbors G u)])
              (define s (hash-ref initial-saturation v (set)))
              (hash-set! initial-saturation v (set-add s c)))]
@@ -800,24 +1039,20 @@
            (let* ([used-callee-vals (filter (lambda (c) (or (<= 7 c 10) (= c -5))) (hash-values colors))]
                   [used-callee-regs (for/set ([c used-callee-vals])
                                       (match c 
-                                        [7 'rbx]
-                                        [8 'r12]
-                                        [9 'r13]
-                                        [10 'r14]
-                                        [-5 'r15]))]
+                                        [7 'rbx] [8 'r12] [9 'r13] [10 'r14] [-5 'r15]))]
                   [new-info (dict-set info 'used-callee used-callee-regs)])
-             (apply-colors (dict-set new-info 'colors colors) blocks colors))
+             (apply-colors new-info blocks colors locals-types))
+
            ;; else :
            (let* ([u (pick-max-saturation W saturation)]
                   [unavailable-colors (hash-ref saturation u (set))]
                   [c (find-mex unavailable-colors)])
-             (hash-set! colors u c)             
-             ;; update neighbours
+             (hash-set! colors u c)            
              (for ([v (get-neighbors G u)])
                (when (set-member? W v)
                  (define s (hash-ref saturation v (set)))
                  (hash-set! saturation v (set-add s c))))
-             (loop (set-remove W u) saturation colors))))])) ;; repeat
+             (loop (set-remove W u) saturation colors))))]))
 
 (define (pick-max-saturation W saturation)
   (define (get-sat v) (set-count (hash-ref saturation v (set))))
@@ -915,6 +1150,9 @@
      (define callee-space (* 8 (length callee-list)))
      (define total-size (align16 (+ stack-space callee-space)))
 
+     (define root-spills (dict-ref info 'num-root-spills 0))
+     (define root-space (* 8 root-spills))
+
      (define prelude-instrs
        (flatten
         (list (Instr 'pushq (list (Reg 'rbp)))
@@ -924,11 +1162,22 @@
                          [i (in-naturals)])
                 (let ([offset (+ stack-space (* 8 i) 8)]) 
                   (Instr 'movq (list (Reg r) (Deref 'rbp (- offset))))))
+              (Instr 'movq (list (Imm 65536) (Reg 'rdi)))
+              (Instr 'movq (list (Imm 65536) (Reg 'rsi)))
+              (Callq 'initialize 2)
+
+              (Instr 'movq (list (Global 'rootstack_begin) (Reg 'r15)))
+
+              (for/list ([i (in-range root-spills)])
+                (Instr 'movq (list (Imm 0) (Deref 'r15 (* 8 i)))))
+
+              (Instr 'addq (list (Imm root-space) (Reg 'r15)))
               (Jmp 'start))))
 
      (define conclusion-instrs
        (flatten
         (list 
+         (Instr 'subq (list (Imm root-space) (Reg 'r15)))
          (for/list ([r callee-list]
                     [i (in-naturals)])
            (let ([offset (+ stack-space (* 8 i) 8)])
@@ -947,26 +1196,29 @@
 ;; must be named "compiler.rkt"
 (define compiler-passes
   `(
-    ;;;  ("shrink" ,shrink ,interp-Lif ,type-check-Lif)
-    ;;;  ("uniquify" ,uniquify ,interp-Lif ,type-check-Lif)
-    ;;;  ("remove complex opera*" ,remove-complex-opera* ,interp-Lif ,type-check-Lif)
-    ;;;  ("explicate control" ,explicate-control ,interp-Cif ,type-check-Cif)
-    ;;;  ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
-    ;;;  ("uncover_live" ,uncover_live ,interp-pseudo-x86-1)
-    ;;;  ("build interference graph" ,build-interference ,interp-x86-1)
-    ;;;  ("allocate registers" ,allocate-registers ,interp-x86-1)
-    ;;;  ("patch instructions" ,patch-instructions ,interp-x86-1)
-    ;;;  ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-1)
+    ;;; ("shrink" ,shrink ,interp-Lwhile ,type-check-Lwhile)
+    ;;; ("uniquify" ,uniquify ,interp-Lwhile ,type-check-Lwhile)
+    ;;; ("uncover-get!" ,uncover-get! ,interp-Lwhile ,type-check-Lwhile)
+    ;;; ("remove complex opera*" ,remove-complex-opera* ,interp-Lwhile ,type-check-Lwhile)
+    ;;; ("explicate control" ,explicate-control ,interp-Cwhile ,type-check-Cwhile)
+    ;;; ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
+    ;;; ("uncover_live" ,uncover_live ,interp-pseudo-x86-1)
+    ;;; ("build interference graph" ,build-interference ,interp-x86-1)
+    ;;; ("allocate registers" ,allocate-registers ,interp-x86-1)
+    ;;; ("patch instructions" ,patch-instructions ,interp-x86-1)
+    ;;; ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-1)
 
-    ("shrink" ,shrink ,interp-Lwhile ,type-check-Lwhile)
-    ("uniquify" ,uniquify ,interp-Lwhile ,type-check-Lwhile)
-    ("uncover-get!" ,uncover-get! ,interp-Lwhile ,type-check-Lwhile)
-    ("remove complex opera*" ,remove-complex-opera* ,interp-Lwhile ,type-check-Lwhile)
-    ("explicate control" ,explicate-control ,interp-Cwhile ,type-check-Cwhile)
-    ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
-     ("uncover_live" ,uncover_live ,interp-pseudo-x86-1)
-     ("build interference graph" ,build-interference ,interp-x86-1)
-     ("allocate registers" ,allocate-registers ,interp-x86-1)
-     ("patch instructions" ,patch-instructions ,interp-x86-1)
-     ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-1)
-     ))
+    ("shrink" ,shrink ,interp-Lvec ,type-check-Lvec)
+    ("uniquify" ,uniquify ,interp-Lvec ,type-check-Lvec)
+    ("uncover-get!" ,uncover-get! ,interp-Lvec ,type-check-Lvec)
+    ("has-type" ,type-check-Lvec-has-type ,#f ,#f)
+    ("expose allocation" ,expose-allocation ,#f ,#f)
+    ("remove complex opera*" ,remove-complex-opera* ,#f ,#f)
+    ("explicate control" ,explicate-control ,interp-Cvec ,type-check-Cvec)
+    ("select_instructions" ,select-instructions ,interp-pseudo-x86-2)
+    ("uncover_live" ,uncover_live ,interp-pseudo-x86-2)
+    ("build interference graph" ,build-interference ,interp-x86-2)
+    ("allocate registers" ,allocate-registers ,interp-x86-2)
+    ("patch instructions" ,patch-instructions ,interp-x86-2)
+    ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-2)
+    ))
