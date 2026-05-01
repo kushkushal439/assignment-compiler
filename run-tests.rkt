@@ -13,6 +13,9 @@
 (require "interp-Cvec.rkt")
 (require "interp.rkt")
 (require "compiler.rkt")
+(require "interp-Cfun.rkt")
+(require "interp-Lfun.rkt")
+(require "type-check-Lfun.rkt")
 ;(debug-level 1)
 ;(AST-output-syntax 'concrete-syntax)
 
@@ -35,12 +38,12 @@
 ;;; (interp-tests "var" #f compiler-passes interp_Lvar "var_test" (tests-for "var"))
 ;;; (interp-tests "cond" #f compiler-passes interp-Lif "cond_test" (tests-for "cond"))
 ;;; (interp-tests "while" #f compiler-passes interp-Lwhile "while_test" (tests-for "while"))
-(interp-tests "vec" #f compiler-passes interp-Lvec "vec_test" (tests-for "vec"))
-
+;;; (interp-tests "vec" #f compiler-passes interp-Lvec "vec_test" (tests-for "vec"))
+(interp-tests "functions" #f compiler-passes interp-Lfun "functions_test" (tests-for "functions"))
 
 ;; Uncomment the following when all the passes are complete to
 ;; test the final x86 code. 
 ;;; (compiler-tests "var" #f compiler-passes "var_test" (tests-for "var"))
 ;;; (compiler-tests "cond" #f compiler-passes "cond_test" (tests-for "cond"))
 ;;; (compiler-tests "while" #f compiler-passes "while_test" (tests-for "while"))
-(compiler-tests "vec" #f compiler-passes "vec_test" (tests-for "vec"))
+;;; (compiler-tests "vec" #f compiler-passes "vec_test" (tests-for "vec"))

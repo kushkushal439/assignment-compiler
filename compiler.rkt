@@ -24,6 +24,9 @@
 (require "type-check-Cwhile.rkt")
 (require "type-check-Cvec.rkt")
 (require "utilities.rkt")
+(require "interp-Cfun.rkt")
+(require "interp-Lfun.rkt")
+(require "type-check-Lfun.rkt")
 (provide (all-defined-out))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -82,6 +85,10 @@
      (If (shrink-exp e1) (shrink-exp e2) (Bool #f))]
     [(Prim 'or (list e1 e2)) 
      (If (shrink-exp e1) (Bool #t) (shrink-exp e2))]
+
+    [(Apply f args)
+     (Apply (shrink-exp f) (map shrink-exp args))]
+
     [(Prim op es) (Prim op (map shrink-exp es))]
     [(If e1 e2 e3) (If (shrink-exp e1) (shrink-exp e2) (shrink-exp e3))]
     [(Let x rhs body) (Let x (shrink-exp rhs) (shrink-exp body))]
@@ -92,47 +99,227 @@
     [(SetBang var rhs) (SetBang var (shrink-exp rhs))]
     [(Begin es body) (Begin (map shrink-exp es) (shrink-exp body))]
     [(WhileLoop cnd body) (WhileLoop (shrink-exp cnd) (shrink-exp body))]
-    [else (error "shrink-exp" e)]))
+    [(HasType exp type) (HasType (shrink-exp exp) type)]
+    [(GlobalValue label) (GlobalValue label)]
+    [(Allocate len type) (Allocate len type)]
+    [(Collect bytes) (Collect bytes)]    
+    [else (error "shrink-exp unhandled:" e)]))
 
-;; shrink : Lwhile -> Lwhile
+(define (shrink-def d)
+  (match d
+    [(Def name params ret-type info body)
+     (Def name params ret-type info (shrink-exp body))]))
+
+;; shrink : LFun -> LFun 
 (define (shrink p)
-  ;;; tests in cond_test_4.rkt to cond_test_7.rkt
   (match p
-    [(Program info e) (Program info (shrink-exp e))]))
+    [(ProgramDefsExp info defs exp)
+     (define shrunk-defs (map shrink-def defs))
+     (define main-def (Def 'main '() 'Integer '() (shrink-exp exp)))
+     (ProgramDefs info (append shrunk-defs (list main-def)))]))
 
 
 (define (uniquify-exp env)
   (lambda (e)
     (match e
-      [(Var x) (Var (dict-ref env x))]
+      [(Var x) (Var (dict-ref env x x))] 
       [(Int n) (Int n)]
       [(Bool b) (Bool b)]
       [(Let x e body)
           (let ([new_var (gensym x)])
-            (Let new_var ((uniquify-exp env) e) ((uniquify-exp (dict-set env x new_var)) body)))]
+            (Let new_var 
+                 ((uniquify-exp env) e) 
+                 ((uniquify-exp (dict-set env x new_var)) body)))]
+                 
+      [(Apply f args)
+       (Apply ((uniquify-exp env) f)
+              (for/list ([arg args]) ((uniquify-exp env) arg)))]
+      
       [(Prim op es)
        (Prim op (for/list ([e es]) ((uniquify-exp env) e)))]
       [(If e1 e2 e3) 
-       (If ((uniquify-exp env) e1)
-           ((uniquify-exp env) e2)
-           ((uniquify-exp env) e3))]
+       (If ((uniquify-exp env) e1) ((uniquify-exp env) e2) ((uniquify-exp env) e3))]
       [(Void) (Void)]
+      
       [(SetBang x rhs)
-       (SetBang (dict-ref env x) ((uniquify-exp env) rhs))]
+       (SetBang (dict-ref env x x) ((uniquify-exp env) rhs))]
+       
       [(WhileLoop cnd body)
-       (WhileLoop ((uniquify-exp env) cnd) 
-                  ((uniquify-exp env) body))]
+       (WhileLoop ((uniquify-exp env) cnd) ((uniquify-exp env) body))]
       [(Begin es body)
-       (Begin (for/list ([e es]) ((uniquify-exp env) e))
-              ((uniquify-exp env) body))])))
+       (Begin (for/list ([e es]) ((uniquify-exp env) e)) ((uniquify-exp env) body))]
+      [(HasType expr type) (HasType ((uniquify-exp env) expr) type)]
+      [else (error "uniquify-exp unhandled:" e)])))
 
-;; uniquify : Lwhile -> Lwhile
+(define (uniquify-def d)
+  (match d
+    [(Def name params ret-type info body)
+     (define env '())      
+     (define new-params 
+       (for/list ([param-pair params])
+         (match param-pair
+           [`(,x : ,t)
+            (define new-x (gensym x))
+            (set! env (dict-set env x new-x)) 
+            `[,new-x : ,t]])))
+            
+     (define new-body ((uniquify-exp env) body))
+     (Def name new-params ret-type info new-body)]))
+
+;; uniquify : LFun -> LFun
 (define (uniquify p)
   (match p
-    [(Program info e) (Program info ((uniquify-exp '()) e))]))
+    [(ProgramDefs info defs) 
+     (ProgramDefs info (map uniquify-def defs))]))
 
 
-;;;;;;;;; A6 uncover get
+;;;;;;; Reveal functions A9
+;; 1. Helper to build a dictionary mapping function names to their arity
+(define (build-arity-map defs)
+  (for/hash ([d defs])
+    (match d
+      [(Def name params ret-type info body)
+       (values name (length params))])))
+
+;; 2. Walk the expression and reveal functions
+(define (reveal-exp arity-map)
+  (lambda (e)
+    (match e
+      [(Var x)
+       (if (hash-has-key? arity-map x)
+           (FunRef x (hash-ref arity-map x))
+           (Var x))]
+      
+      [(Int n) (Int n)]
+      [(Bool b) (Bool b)]
+      [(Void) (Void)]
+      [(Let x rhs body)
+       (Let x ((reveal-exp arity-map) rhs) ((reveal-exp arity-map) body))]
+      
+      [(Apply f args)
+       (Apply ((reveal-exp arity-map) f)
+              (map (reveal-exp arity-map) args))]
+              
+      [(Prim op es)
+       (Prim op (map (reveal-exp arity-map) es))]
+      [(If e1 e2 e3)
+       (If ((reveal-exp arity-map) e1) ((reveal-exp arity-map) e2) ((reveal-exp arity-map) e3))]
+      [(Begin es body)
+       (Begin (map (reveal-exp arity-map) es) ((reveal-exp arity-map) body))]
+      [(WhileLoop cnd body)
+       (WhileLoop ((reveal-exp arity-map) cnd) ((reveal-exp arity-map) body))]
+      [(SetBang x rhs)
+       (SetBang x ((reveal-exp arity-map) rhs))]
+       
+      [(HasType expr type) (HasType ((reveal-exp arity-map) expr) type)]
+      [else (error "reveal-exp unhandled:" e)])))
+
+(define (reveal-def arity-map d)
+  (match d
+    [(Def name params ret-type info body)
+     (Def name params ret-type info ((reveal-exp arity-map) body))]))
+
+;; reveal-functions : LFun -> LFunRef
+(define (reveal-functions p)
+  (match p
+    [(ProgramDefs info defs)
+     (define arity-map (build-arity-map defs))
+     (ProgramDefs info (map (lambda (d) (reveal-def arity-map d)) defs))]))
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;; Limit functions A9
+(define (limit-exp env)
+  (lambda (e)
+    (match e
+      ;; If we see a variable, check if it was packed into the tuple!
+      [(Var x)
+       (if (hash-has-key? env x)
+           (let* ([tup-info (hash-ref env x)]
+                  [tup-var (car tup-info)]
+                  [k (cdr tup-info)])
+             (Prim 'vector-ref (list (Var tup-var) (Int k))))
+           (Var x))]
+           
+      ;; If a function reference had > 6 params, its new arity is exactly 6.
+      [(FunRef f n)
+       (if (> n 6)
+           (FunRef f 6)
+           (FunRef f n))]
+           
+      [(Int n) (Int n)]
+      [(Bool b) (Bool b)]
+      [(Void) (Void)]
+      
+      [(Let x rhs body)
+       (Let x ((limit-exp env) rhs) ((limit-exp env) body))]
+       
+      ;; --- NEW: Function Application Packing ---
+      [(Apply f args)
+       (define new-f ((limit-exp env) f))
+       (define new-args (map (limit-exp env) args))
+       (if (> (length new-args) 6)
+           ;; Pack arguments from index 5 onward into a vector
+           (let* ([kept-args (take new-args 5)]
+                  [rest-args (drop new-args 5)]
+                  [tup-arg (Prim 'vector rest-args)])
+             (Apply new-f (append kept-args (list tup-arg))))
+           ;; Otherwise, leave it alone
+           (Apply new-f new-args))]
+      ;; ---------------------------------------
+      
+      [(Prim op es)
+       (Prim op (map (limit-exp env) es))]
+      [(If e1 e2 e3)
+       (If ((limit-exp env) e1) ((limit-exp env) e2) ((limit-exp env) e3))]
+      [(Begin es body)
+       (Begin (map (limit-exp env) es) ((limit-exp env) body))]
+      [(WhileLoop cnd body)
+       (WhileLoop ((limit-exp env) cnd) ((limit-exp env) body))]
+      [(SetBang x rhs)
+       (SetBang x ((limit-exp env) rhs))]
+       
+      [(HasType expr type) (HasType ((limit-exp env) expr) type)]
+      [else (error "limit-exp unhandled:" e)])))
+
+;; 2. The Definition visitor
+(define (limit-def d)
+  (match d
+    [(Def name params ret-type info body)
+     (if (> (length params) 6)
+         ;; --- NEW: Function Parameter Packing ---
+         (let* ([kept-params (take params 5)]
+                [rest-params (drop params 5)]
+                [tup-var (gensym 'tup)]
+                
+                ;; Extract the types of the remaining parameters to build the Vector type
+                [rest-types (for/list ([p rest-params]) 
+                              (match p [`(,x : ,t) t]))]
+                [tup-type `(Vector ,@rest-types)]
+                
+                ;; Append the new tuple parameter as the 6th parameter
+                [new-params (append kept-params (list `[,tup-var : ,tup-type]))]
+                
+                ;; Build the environment mapping x_i -> (tup-var . k)
+                [env (make-hash)])
+           
+           (for ([p rest-params]
+                 [k (in-naturals)])
+             (match p [`(,x : ,t) (hash-set! env x (cons tup-var k))]))
+             
+           (Def name new-params ret-type info ((limit-exp env) body)))
+         ;; ---------------------------------------
+         
+         ;; If <= 6 parameters, do nothing to the signature, just scan the body
+         (Def name params ret-type info ((limit-exp (make-hash)) body)))]))
+
+;; 3. The main pass
+;; limit-functions : LFunRef -> LFunRef
+(define (limit-functions p)
+  (match p
+    [(ProgramDefs info defs)
+     (ProgramDefs info (map limit-def defs))]))
+
+;;;;;;;;;;;;;;;;;;;;
 
 (define (collect-set! e)
   (match e
@@ -140,6 +327,13 @@
     [(Int n) (set)]
     [(Bool b) (set)]
     [(Void) (set)]
+    
+    ;; --- NEW: Function nodes ---
+    [(FunRef f n) (set)] 
+    [(Apply f args)
+     (foldl set-union (collect-set! f) (map collect-set! args))]
+    ;; ---------------------------
+    
     [(Let x rhs body)
      (set-union (collect-set! rhs) (collect-set! body))]
     [(SetBang var rhs)
@@ -154,9 +348,13 @@
                 (collect-set! body))]
     [(WhileLoop cnd body)
      (set-union (collect-set! cnd) (collect-set! body))]
+     
+    ;; Pass-through wrapper
+    [(HasType expr type) (collect-set! expr)]
     [else (error "collect-set!: unhandled expression" e)]))
 
 
+;; 2. Update uncover-get!-exp
 (define ((uncover-get!-exp set!-vars) e)
   (match e
     [(Var x)
@@ -166,6 +364,14 @@
     [(Int n) (Int n)]
     [(Bool b) (Bool b)]
     [(Void) (Void)]
+    
+    ;; --- NEW: Function nodes ---
+    [(FunRef f n) (FunRef f n)]
+    [(Apply f args)
+     (Apply ((uncover-get!-exp set!-vars) f)
+            (map (uncover-get!-exp set!-vars) args))]
+    ;; ---------------------------
+    
     [(Let x rhs body)
      (Let x 
           ((uncover-get!-exp set!-vars) rhs) 
@@ -184,22 +390,36 @@
     [(WhileLoop cnd body)
      (WhileLoop ((uncover-get!-exp set!-vars) cnd) 
                 ((uncover-get!-exp set!-vars) body))]
+                
+    ;; Pass-through wrapper
+    [(HasType expr type) (HasType ((uncover-get!-exp set!-vars) expr) type)]
     [else (error "uncover-get!-exp: unhandled expression" e)]))
 
-;; uncover-get! : Lwhile -> Lwhile
+
+;; 3. NEW: Process a single function definition
+(define (uncover-get!-def d)
+  (match d
+    [(Def name params ret-type info body)
+     ;; Find all mutated variables inside THIS function only
+     (define set!-vars (collect-set! body))
+     ;; Replace them with GetBang using only this function's mutated variables
+     (Def name params ret-type info ((uncover-get!-exp set!-vars) body))]))
+
+
+;; 4. Upgraded uncover-get! main pass
+;; uncover-get! : LFunRef -> LFunRef
 (define (uncover-get! p)
   (match p
-    [(Program info e)
-     (define set!-vars (collect-set! e))
-     (Program info ((uncover-get!-exp set!-vars) e))]))
+    [(ProgramDefs info defs)
+     (ProgramDefs info (map uncover-get!-def defs))]))
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;; uncoverget end
 
-
-;;;;;;;;;;;;;;;;;; expose allocation A8
+;; 1. Update the expression visitor
 (define (expose-alloc-exp e)
   (match e
+    ;; --- Core Allocation Logic (Unchanged) ---
     [(HasType (Prim 'vector es) type)
      (define len (length es))
      (define bytes (+ 8 (* 8 len)))
@@ -234,6 +454,11 @@
 
     [(HasType e t) (HasType (expose-alloc-exp e) t)]
 
+    ;; --- NEW: Function nodes ---
+    [(FunRef f n) (FunRef f n)]
+    [(Apply f args)
+     (Apply (expose-alloc-exp f) (map expose-alloc-exp args))]
+    ;; ---------------------------
 
     [(Let x rhs body) (Let x (expose-alloc-exp rhs) (expose-alloc-exp body))]
     [(If c t e-f) (If (expose-alloc-exp c) (expose-alloc-exp t) (expose-alloc-exp e-f))]
@@ -249,13 +474,22 @@
     
     [else (error "expose-allocation unhandled:" e)]))
 
-;; expose-allocation : LTup -> LAlloc
+;; 2. NEW: Process a single function definition
+(define (expose-alloc-def d)
+  (match d
+    [(Def name params ret-type info body)
+     (Def name params ret-type info (expose-alloc-exp body))]))
+
+;; 3. Upgraded main pass
+;; expose-allocation : LFunRef -> LAlloc
 (define (expose-allocation p)
   (match p
-    [(Program info e) (Program info (expose-alloc-exp e))]))
+    [(ProgramDefs info defs) 
+     (ProgramDefs info (map expose-alloc-def defs))]))
 
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-
+;; 1. Update atomic? (No changes needed, FunRef is intentionally NOT atomic!)
 (define (atomic? e)
   (match e
     [(Int _) #t]
@@ -264,12 +498,14 @@
     [(Void) #t]
     [_ #f]))
 
+;; Helper for folding Let bindings (unchanged)
 (define (wrap bindings body)
   (foldr (λ (b acc)
            (Let (car b) (cdr b) acc))
          body
          bindings))
 
+;; 2. Update rco_atom (No structural changes needed)
 (define (rco_atom e)
   (let ([e* (rco_exp e)])
     (if (atomic? e*)
@@ -278,6 +514,7 @@
           (values (Var t)
                   (list (cons t e*)))))))
 
+;; 3. Update rco_exp to handle FunRef and Apply
 (define (rco_exp e)
   (match e
     [(Int _) e]
@@ -289,7 +526,7 @@
     [(Allocate len type) e]
     [(Collect bytes) e]
 
-    [(GetBang _) e]
+    [(GetBang x) (GetBang x)]
     [(SetBang x rhs)
      (SetBang x (rco_exp rhs))]
     [(Begin es body)
@@ -299,8 +536,31 @@
 
     [(If e1 e2 e3) (If (rco_exp e1) (rco_exp e2) (rco_exp e3))]
     [(Let x rhs body)
-     (Let x (rco_exp rhs)
-          (rco_exp body))]
+     (Let x (rco_exp rhs) (rco_exp body))]
+     
+    ;; --- NEW: FunRef ---
+    ;; Even though it looks atomic, we just return it as a complex expression.
+    ;; If it's inside a Prim or Apply, rco_atom will automatically wrap it in a Let!
+    [(FunRef f n) (FunRef f n)]
+    
+    ;; --- NEW: Apply ---
+    ;; We must make the function 'f' AND all 'args' atomic!
+    [(Apply f args)
+     ;; We treat 'f' as just another argument to process so we can use the same loop
+     (let loop ([es (cons f args)] [atoms '()] [bindings '()])
+       (if (null? es)
+           ;; When done processing, the first atom is the function, the rest are arguments
+           (let* ([rev-atoms (reverse atoms)]
+                  [f-atm (car rev-atoms)]
+                  [args-atm (cdr rev-atoms)])
+             (wrap bindings (Apply f-atm args-atm)))
+           ;; Process the next expression to make it atomic
+           (let-values ([(a bs) (rco_atom (car es))])
+             (loop (cdr es)
+                   (cons a atoms)
+                   (append bindings bs)))))]
+    ;; ------------------
+    
     [(Prim op es)
      (let loop ([es es] [atoms '()] [bindings '()])
        (if (null? es)
@@ -309,12 +569,25 @@
            (let-values ([(a bs) (rco_atom (car es))])
              (loop (cdr es)
                    (cons a atoms)
-                   (append bindings bs)))))]))
+                   (append bindings bs)))))]
+                   
+    [(HasType expr type) (HasType (rco_exp expr) type)]
+    [else (error "rco_exp unhandled:" e)]))
 
-;; remove-complex-opera* : Lwhile -> Lwhile^mon
+;; 4. NEW: Process a single function definition
+(define (rco_def d)
+  (match d
+    [(Def name params ret-type info body)
+     (Def name params ret-type info (rco_exp body))]))
+
+;; 5. Upgraded rco main pass
+;; remove-complex-opera* : LAlloc -> LmonRef
 (define (remove-complex-opera* p)
    (match p
-    [(Program info e) (Program info (rco_exp e))]))
+    [(ProgramDefs info defs) 
+     (ProgramDefs info (map rco_def defs))]))
+
+;;;;;;;;; HEREBRO
 
 ;; explicate start (A6)
 
@@ -1197,29 +1470,34 @@
 ;; must be named "compiler.rkt"
 (define compiler-passes
   `(
-    ;;; ("shrink" ,shrink ,interp-Lwhile ,type-check-Lwhile)
-    ;;; ("uniquify" ,uniquify ,interp-Lwhile ,type-check-Lwhile)
-    ;;; ("uncover-get!" ,uncover-get! ,interp-Lwhile ,type-check-Lwhile)
-    ;;; ("remove complex opera*" ,remove-complex-opera* ,interp-Lwhile ,type-check-Lwhile)
-    ;;; ("explicate control" ,explicate-control ,interp-Cwhile ,type-check-Cwhile)
-    ;;; ("select_instructions" ,select-instructions ,interp-pseudo-x86-1)
-    ;;; ("uncover_live" ,uncover_live ,interp-pseudo-x86-1)
-    ;;; ("build interference graph" ,build-interference ,interp-x86-1)
-    ;;; ("allocate registers" ,allocate-registers ,interp-x86-1)
-    ;;; ("patch instructions" ,patch-instructions ,interp-x86-1)
-    ;;; ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-1)
 
-    ("shrink" ,shrink ,interp-Lvec ,type-check-Lvec)
-    ("uniquify" ,uniquify ,interp-Lvec ,type-check-Lvec)
-    ("uncover-get!" ,uncover-get! ,interp-Lvec ,type-check-Lvec)
-    ("has-type" ,type-check-Lvec-has-type ,#f ,#f)
+    ("shrink" ,shrink ,interp-Lfun ,type-check-Lfun)
+    ("uniquify" ,uniquify ,interp-Lfun ,type-check-Lfun)
+    ("reveal-functions" ,reveal-functions ,#f ,#f)
+    ("limit-functions" ,limit-functions ,#f ,#f)
+    ("uncover-get!" ,uncover-get! ,#f ,#f)
+    ("has-type" ,type-check-Lfun-has-type ,#f ,#f)
     ("expose allocation" ,expose-allocation ,#f ,#f)
     ("remove complex opera*" ,remove-complex-opera* ,#f ,#f)
-    ("explicate control" ,explicate-control ,interp-Cvec ,type-check-Cvec)
-    ("select_instructions" ,select-instructions ,interp-pseudo-x86-2)
-    ("uncover_live" ,uncover_live ,interp-pseudo-x86-2)
-    ("build interference graph" ,build-interference ,interp-x86-2)
-    ("allocate registers" ,allocate-registers ,interp-x86-2)
-    ("patch instructions" ,patch-instructions ,interp-x86-2)
-    ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-2)
+    ;;; ("explicate control" ,explicate-control ,interp-Cvec ,type-check-Cvec)
+    ;;; ("select_instructions" ,select-instructions ,interp-pseudo-x86-2)
+    ;;; ("uncover_live" ,uncover_live ,interp-pseudo-x86-2)
+    ;;; ("build interference graph" ,build-interference ,interp-x86-2)
+    ;;; ("allocate registers" ,allocate-registers ,interp-x86-2)
+    ;;; ("patch instructions" ,patch-instructions ,interp-x86-2)
+    ;;; ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-2)
+
+    ;;; ("shrink" ,shrink ,interp-Lvec ,type-check-Lvec)
+    ;;; ("uniquify" ,uniquify ,interp-Lvec ,type-check-Lvec)
+    ;;; ("uncover-get!" ,uncover-get! ,interp-Lvec ,type-check-Lvec)
+    ;;; ("has-type" ,type-check-Lvec-has-type ,#f ,#f)
+    ;;; ("expose allocation" ,expose-allocation ,#f ,#f)
+    ;;; ("remove complex opera*" ,remove-complex-opera* ,#f ,#f)
+    ;;; ("explicate control" ,explicate-control ,interp-Cvec ,type-check-Cvec)
+    ;;; ("select_instructions" ,select-instructions ,interp-pseudo-x86-2)
+    ;;; ("uncover_live" ,uncover_live ,interp-pseudo-x86-2)
+    ;;; ("build interference graph" ,build-interference ,interp-x86-2)
+    ;;; ("allocate registers" ,allocate-registers ,interp-x86-2)
+    ;;; ("patch instructions" ,patch-instructions ,interp-x86-2)
+    ;;; ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-2)
     ))
