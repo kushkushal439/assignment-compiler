@@ -539,32 +539,32 @@
   (match s
     [(Assign (Var x) (GlobalValue label))
      (list (Instr 'movq (list (Global label) (Var x))))]
-
+  
     [(Assign (Var x) (Allocate len type))
      (let ([tag (compute-tag type)])
-       (list (Instr 'movq (list (Global 'free_ptr) (Reg 'rax)))
+       (list (Instr 'movq (list (Global 'free_ptr) (Reg 'r11)))
              (Instr 'addq (list (Imm (* 8 (+ len 1))) (Global 'free_ptr)))
-             (Instr 'movq (list (Imm tag) (Deref 'rax 0)))
-             (Instr 'movq (list (Reg 'rax) (Var x)))))]
+             (Instr 'movq (list (Imm tag) (Deref 'r11 0)))
+             (Instr 'movq (list (Reg 'r11) (Var x)))))]
 
     [(Assign (Var x) (Prim 'vector-ref (list tup (Int n))))
-     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
-           (Instr 'movq (list (Deref 'rax (* 8 (+ n 1))) (Var x))))]
+     (list (Instr 'movq (list (select-arg tup) (Reg 'r11)))
+           (Instr 'movq (list (Deref 'r11 (* 8 (+ n 1))) (Var x))))]
 
     [(Assign (Var x) (Prim 'vector-set! (list tup (Int n) rhs)))
-     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
-           (Instr 'movq (list (select-arg rhs) (Deref 'rax (* 8 (+ n 1)))))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'r11)))
+           (Instr 'movq (list (select-arg rhs) (Deref 'r11 (* 8 (+ n 1)))))
            (Instr 'movq (list (Imm 0) (Var x))))]
 
     [(Assign (Var x) (Prim 'vector-length (list tup)))
-     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
-           (Instr 'movq (list (Deref 'rax 0) (Var x)))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'r11)))
+           (Instr 'movq (list (Deref 'r11 0) (Var x)))
            (Instr 'sarq (list (Imm 1) (Var x)))
            (Instr 'andq (list (Imm 63) (Var x))))]
 
     [(Prim 'vector-set! (list tup (Int n) rhs))
-     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
-           (Instr 'movq (list (select-arg rhs) (Deref 'rax (* 8 (+ n 1))))))]
+     (list (Instr 'movq (list (select-arg tup) (Reg 'r11)))
+           (Instr 'movq (list (select-arg rhs) (Deref 'r11 (* 8 (+ n 1))))))]
 
     [(Collect bytes)
      (list (Instr 'movq (list (Reg 'r15) (Reg 'rdi)))
@@ -619,25 +619,26 @@
 
     [(Return (Allocate len type))
      (let ([tag (compute-tag type)])
-       (list (Instr 'movq (list (Global 'free_ptr) (Reg 'rax))) 
+       (list (Instr 'movq (list (Global 'free_ptr) (Reg 'r11))) 
              (Instr 'addq (list (Imm (* 8 (+ len 1))) (Global 'free_ptr)))
-             (Instr 'movq (list (Imm tag) (Deref 'rax 0)))
+             (Instr 'movq (list (Imm tag) (Deref 'r11 0)))
+             (Instr 'movq (list (Reg 'r11) (Reg 'rax))) ;; Move the pointer to the return register
              (Jmp 'conclusion)))]
 
     [(Return (Prim 'vector-ref (list tup (Int n))))
-     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
-           (Instr 'movq (list (Deref 'rax (* 8 (+ n 1))) (Reg 'rax)))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'r11)))
+           (Instr 'movq (list (Deref 'r11 (* 8 (+ n 1))) (Reg 'rax)))
            (Jmp 'conclusion))]
 
     [(Return (Prim 'vector-set! (list tup (Int n) rhs)))
-     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
-           (Instr 'movq (list (select-arg rhs) (Deref 'rax (* 8 (+ n 1)))))
-           (Instr 'movq (list (Imm 0) (Reg 'rax)))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'r11)))
+           (Instr 'movq (list (select-arg rhs) (Deref 'r11 (* 8 (+ n 1)))))
+           (Instr 'movq (list (Imm 0) (Reg 'rax))) ;; Returns Void (0)
            (Jmp 'conclusion))]
 
     [(Return (Prim 'vector-length (list tup)))
-     (list (Instr 'movq (list (select-arg tup) (Reg 'rax)))
-           (Instr 'movq (list (Deref 'rax 0) (Reg 'rax)))
+     (list (Instr 'movq (list (select-arg tup) (Reg 'r11)))
+           (Instr 'movq (list (Deref 'r11 0) (Reg 'rax)))
            (Instr 'sarq (list (Imm 1) (Reg 'rax)))
            (Instr 'andq (list (Imm 63) (Reg 'rax)))
            (Jmp 'conclusion))]
@@ -1090,24 +1091,24 @@
             [a2 (second args)])
         (cond
           [(and (eq? op 'movzbq) (Deref? a2))
-           (list (Instr 'movzbq (list a1 (Reg 'r11)))
-                 (Instr 'movq (list (Reg 'r11) a2)))] ;; r11 -> -4
+           (list (Instr 'movzbq (list a1 (Reg 'rax)))
+                 (Instr 'movq (list (Reg 'rax) a2)))]
 
           [(and (eq? op 'cmpq) (Imm? a2))
-          (list (Instr 'movq (list a2 (Reg 'r11)))
-                (Instr op (list a1 (Reg 'r11))))]
+          (list (Instr 'movq (list a2 (Reg 'rax)))
+                (Instr op (list a1 (Reg 'rax))))]
 
           [(and (Deref? a1) (Deref? a2))
-           (list (Instr 'movq (list a1 (Reg 'r11)))
-                 (Instr op (list (Reg 'r11) a2)))]
+           (list (Instr 'movq (list a1 (Reg 'rax)))
+                 (Instr op (list (Reg 'rax) a2)))]
 
           [(big-imm? a1)
-           (list (Instr 'movq (list a1 (Reg 'r11)))
-                 (Instr op (list (Reg 'r11) a2)))]
+           (list (Instr 'movq (list a1 (Reg 'rax)))
+                 (Instr op (list (Reg 'rax) a2)))]
 
           [(big-imm? a2)
-           (list (Instr 'movq (list a2 (Reg 'r11)))
-                 (Instr op (list a1 (Reg 'r11))))]
+           (list (Instr 'movq (list a2 (Reg 'rax)))
+                 (Instr op (list a1 (Reg 'rax))))]
           [else (list (Instr op args))]))))
 
 (define (patch-instr instr)
