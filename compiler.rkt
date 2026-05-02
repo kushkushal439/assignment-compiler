@@ -23,6 +23,7 @@
 (require "type-check-Cif.rkt")
 (require "type-check-Cwhile.rkt")
 (require "type-check-Cvec.rkt")
+(require "type-check-Cfun.rkt")
 (require "utilities.rkt")
 (require "interp-Cfun.rkt")
 (require "interp-Lfun.rkt")
@@ -76,9 +77,6 @@
 ;; HW Passes
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-;;; select_instructions, build_interference, allocate_registers, prelude_and_conclusion
-
-
 (define (shrink-exp e)
   (match e
     [(Prim 'and (list e1 e2)) 
@@ -116,7 +114,11 @@
     [(ProgramDefsExp info defs exp)
      (define shrunk-defs (map shrink-def defs))
      (define main-def (Def 'main '() 'Integer '() (shrink-exp exp)))
-     (ProgramDefs info (append shrunk-defs (list main-def)))]))
+     (ProgramDefs info (append shrunk-defs (list main-def)))]
+    
+    [(Program info exp) 
+     (define main-def (Def 'main '() 'Integer '() (shrink-exp exp)))
+     (ProgramDefs info (list main-def))]))
 
 
 (define (uniquify-exp env)
@@ -174,14 +176,12 @@
 
 
 ;;;;;;; Reveal functions A9
-;; 1. Helper to build a dictionary mapping function names to their arity
 (define (build-arity-map defs)
   (for/hash ([d defs])
     (match d
       [(Def name params ret-type info body)
        (values name (length params))])))
 
-;; 2. Walk the expression and reveal functions
 (define (reveal-exp arity-map)
   (lambda (e)
     (match e
@@ -231,7 +231,6 @@
 (define (limit-exp env)
   (lambda (e)
     (match e
-      ;; If we see a variable, check if it was packed into the tuple!
       [(Var x)
        (if (hash-has-key? env x)
            (let* ([tup-info (hash-ref env x)]
@@ -240,7 +239,6 @@
              (Prim 'vector-ref (list (Var tup-var) (Int k))))
            (Var x))]
            
-      ;; If a function reference had > 6 params, its new arity is exactly 6.
       [(FunRef f n)
        (if (> n 6)
            (FunRef f 6)
@@ -249,23 +247,19 @@
       [(Int n) (Int n)]
       [(Bool b) (Bool b)]
       [(Void) (Void)]
-      
       [(Let x rhs body)
        (Let x ((limit-exp env) rhs) ((limit-exp env) body))]
        
-      ;; --- NEW: Function Application Packing ---
       [(Apply f args)
        (define new-f ((limit-exp env) f))
        (define new-args (map (limit-exp env) args))
        (if (> (length new-args) 6)
-           ;; Pack arguments from index 5 onward into a vector
            (let* ([kept-args (take new-args 5)]
                   [rest-args (drop new-args 5)]
                   [tup-arg (Prim 'vector rest-args)])
              (Apply new-f (append kept-args (list tup-arg))))
-           ;; Otherwise, leave it alone
            (Apply new-f new-args))]
-      ;; ---------------------------------------
+
       
       [(Prim op es)
        (Prim op (map (limit-exp env) es))]
@@ -277,29 +271,21 @@
        (WhileLoop ((limit-exp env) cnd) ((limit-exp env) body))]
       [(SetBang x rhs)
        (SetBang x ((limit-exp env) rhs))]
-       
       [(HasType expr type) (HasType ((limit-exp env) expr) type)]
+
       [else (error "limit-exp unhandled:" e)])))
 
-;; 2. The Definition visitor
 (define (limit-def d)
   (match d
     [(Def name params ret-type info body)
      (if (> (length params) 6)
-         ;; --- NEW: Function Parameter Packing ---
          (let* ([kept-params (take params 5)]
                 [rest-params (drop params 5)]
                 [tup-var (gensym 'tup)]
-                
-                ;; Extract the types of the remaining parameters to build the Vector type
                 [rest-types (for/list ([p rest-params]) 
                               (match p [`(,x : ,t) t]))]
                 [tup-type `(Vector ,@rest-types)]
-                
-                ;; Append the new tuple parameter as the 6th parameter
                 [new-params (append kept-params (list `[,tup-var : ,tup-type]))]
-                
-                ;; Build the environment mapping x_i -> (tup-var . k)
                 [env (make-hash)])
            
            (for ([p rest-params]
@@ -307,19 +293,15 @@
              (match p [`(,x : ,t) (hash-set! env x (cons tup-var k))]))
              
            (Def name new-params ret-type info ((limit-exp env) body)))
-         ;; ---------------------------------------
-         
-         ;; If <= 6 parameters, do nothing to the signature, just scan the body
          (Def name params ret-type info ((limit-exp (make-hash)) body)))]))
 
-;; 3. The main pass
 ;; limit-functions : LFunRef -> LFunRef
 (define (limit-functions p)
   (match p
     [(ProgramDefs info defs)
      (ProgramDefs info (map limit-def defs))]))
 
-;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;; limit end
 
 (define (collect-set! e)
   (match e
@@ -327,12 +309,11 @@
     [(Int n) (set)]
     [(Bool b) (set)]
     [(Void) (set)]
-    
-    ;; --- NEW: Function nodes ---
+
+
     [(FunRef f n) (set)] 
     [(Apply f args)
      (foldl set-union (collect-set! f) (map collect-set! args))]
-    ;; ---------------------------
     
     [(Let x rhs body)
      (set-union (collect-set! rhs) (collect-set! body))]
@@ -349,12 +330,10 @@
     [(WhileLoop cnd body)
      (set-union (collect-set! cnd) (collect-set! body))]
      
-    ;; Pass-through wrapper
     [(HasType expr type) (collect-set! expr)]
     [else (error "collect-set!: unhandled expression" e)]))
 
 
-;; 2. Update uncover-get!-exp
 (define ((uncover-get!-exp set!-vars) e)
   (match e
     [(Var x)
@@ -365,13 +344,12 @@
     [(Bool b) (Bool b)]
     [(Void) (Void)]
     
-    ;; --- NEW: Function nodes ---
     [(FunRef f n) (FunRef f n)]
     [(Apply f args)
      (Apply ((uncover-get!-exp set!-vars) f)
             (map (uncover-get!-exp set!-vars) args))]
-    ;; ---------------------------
-    
+
+
     [(Let x rhs body)
      (Let x 
           ((uncover-get!-exp set!-vars) rhs) 
@@ -391,22 +369,17 @@
      (WhileLoop ((uncover-get!-exp set!-vars) cnd) 
                 ((uncover-get!-exp set!-vars) body))]
                 
-    ;; Pass-through wrapper
     [(HasType expr type) (HasType ((uncover-get!-exp set!-vars) expr) type)]
     [else (error "uncover-get!-exp: unhandled expression" e)]))
 
 
-;; 3. NEW: Process a single function definition
 (define (uncover-get!-def d)
   (match d
     [(Def name params ret-type info body)
-     ;; Find all mutated variables inside THIS function only
      (define set!-vars (collect-set! body))
-     ;; Replace them with GetBang using only this function's mutated variables
      (Def name params ret-type info ((uncover-get!-exp set!-vars) body))]))
 
 
-;; 4. Upgraded uncover-get! main pass
 ;; uncover-get! : LFunRef -> LFunRef
 (define (uncover-get! p)
   (match p
@@ -416,10 +389,8 @@
 
 ;;;;;;;;;;;;;;;;;;;;;;;;; uncoverget end
 
-;; 1. Update the expression visitor
 (define (expose-alloc-exp e)
   (match e
-    ;; --- Core Allocation Logic (Unchanged) ---
     [(HasType (Prim 'vector es) type)
      (define len (length es))
      (define bytes (+ 8 (* 8 len)))
@@ -454,11 +425,9 @@
 
     [(HasType e t) (HasType (expose-alloc-exp e) t)]
 
-    ;; --- NEW: Function nodes ---
     [(FunRef f n) (FunRef f n)]
     [(Apply f args)
      (Apply (expose-alloc-exp f) (map expose-alloc-exp args))]
-    ;; ---------------------------
 
     [(Let x rhs body) (Let x (expose-alloc-exp rhs) (expose-alloc-exp body))]
     [(If c t e-f) (If (expose-alloc-exp c) (expose-alloc-exp t) (expose-alloc-exp e-f))]
@@ -474,13 +443,11 @@
     
     [else (error "expose-allocation unhandled:" e)]))
 
-;; 2. NEW: Process a single function definition
 (define (expose-alloc-def d)
   (match d
     [(Def name params ret-type info body)
      (Def name params ret-type info (expose-alloc-exp body))]))
 
-;; 3. Upgraded main pass
 ;; expose-allocation : LFunRef -> LAlloc
 (define (expose-allocation p)
   (match p
@@ -489,7 +456,6 @@
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-;; 1. Update atomic? (No changes needed, FunRef is intentionally NOT atomic!)
 (define (atomic? e)
   (match e
     [(Int _) #t]
@@ -498,14 +464,12 @@
     [(Void) #t]
     [_ #f]))
 
-;; Helper for folding Let bindings (unchanged)
 (define (wrap bindings body)
   (foldr (λ (b acc)
            (Let (car b) (cdr b) acc))
          body
          bindings))
 
-;; 2. Update rco_atom (No structural changes needed)
 (define (rco_atom e)
   (let ([e* (rco_exp e)])
     (if (atomic? e*)
@@ -514,7 +478,6 @@
           (values (Var t)
                   (list (cons t e*)))))))
 
-;; 3. Update rco_exp to handle FunRef and Apply
 (define (rco_exp e)
   (match e
     [(Int _) e]
@@ -537,30 +500,22 @@
     [(If e1 e2 e3) (If (rco_exp e1) (rco_exp e2) (rco_exp e3))]
     [(Let x rhs body)
      (Let x (rco_exp rhs) (rco_exp body))]
-     
-    ;; --- NEW: FunRef ---
-    ;; Even though it looks atomic, we just return it as a complex expression.
-    ;; If it's inside a Prim or Apply, rco_atom will automatically wrap it in a Let!
+
+
     [(FunRef f n) (FunRef f n)]
-    
-    ;; --- NEW: Apply ---
-    ;; We must make the function 'f' AND all 'args' atomic!
     [(Apply f args)
-     ;; We treat 'f' as just another argument to process so we can use the same loop
      (let loop ([es (cons f args)] [atoms '()] [bindings '()])
        (if (null? es)
-           ;; When done processing, the first atom is the function, the rest are arguments
            (let* ([rev-atoms (reverse atoms)]
                   [f-atm (car rev-atoms)]
                   [args-atm (cdr rev-atoms)])
              (wrap bindings (Apply f-atm args-atm)))
-           ;; Process the next expression to make it atomic
            (let-values ([(a bs) (rco_atom (car es))])
              (loop (cdr es)
                    (cons a atoms)
                    (append bindings bs)))))]
-    ;; ------------------
-    
+
+
     [(Prim op es)
      (let loop ([es es] [atoms '()] [bindings '()])
        (if (null? es)
@@ -574,22 +529,20 @@
     [(HasType expr type) (HasType (rco_exp expr) type)]
     [else (error "rco_exp unhandled:" e)]))
 
-;; 4. NEW: Process a single function definition
 (define (rco_def d)
   (match d
     [(Def name params ret-type info body)
      (Def name params ret-type info (rco_exp body))]))
 
-;; 5. Upgraded rco main pass
 ;; remove-complex-opera* : LAlloc -> LmonRef
 (define (remove-complex-opera* p)
    (match p
     [(ProgramDefs info defs) 
      (ProgramDefs info (map rco_def defs))]))
 
-;;;;;;;;; HEREBRO
 
-;; explicate start (A6)
+;;;;;;;;;;;;;;;;; explicate start A9
+
 
 ;;; global store for blocks
 (define basic-blocks (make-hash))
@@ -610,13 +563,16 @@
     [(Void) cont]
     [(GetBang _) cont]
 
+    [(FunRef _ _) cont]
+    [(Apply f args)
+     (let ([dummy (gensym '_)])
+       (Seq (Assign (Var dummy) (Call f args)) cont))]
 
     [(GlobalValue _) cont]
     [(Allocate _ _) cont]
     [(Collect bytes) (Seq (Collect bytes) cont)]
 
     [(Prim op es)
-     ;; vector-set! is a side-effect! We must sequence it.
      (if (or (eq? op 'read) (eq? op 'vector-set!))
          (Seq (Prim op es) cont)
          cont)]
@@ -656,6 +612,14 @@
 
     [(Let x rhs body)
      (explicate_assign rhs x (explicate_pred body thn els))]
+
+
+    [(Apply f args)
+     (let ([tmp (gensym 'tmp)]
+           [thn-block (create_block thn)]
+           [els-block (create_block els)])
+       (Seq (Assign (Var tmp) (Call f args))
+            (IfStmt (Prim 'eq? (list (Var tmp) (Bool #t))) thn-block els-block)))]
 
     [(Prim op es)
      (match op
@@ -701,6 +665,8 @@
     [(Bool b) (Return (Bool b))]
     [(Void) (Return (Void))]
 
+    [(FunRef f n) (Return (FunRef f n))]
+    [(Apply f args) (TailCall f args)]
 
     [(GlobalValue name) (Return (GlobalValue name))]
     [(Allocate len type) (Return (Allocate len type))]
@@ -732,6 +698,8 @@
     [(Bool b) (Seq (Assign (Var x) (Bool b)) cont)]
     [(Void) (Seq (Assign (Var x) (Void)) cont)]
 
+    [(FunRef f n) (Seq (Assign (Var x) (FunRef f n)) cont)]
+    [(Apply f args) (Seq (Assign (Var x) (Call f args)) cont)]
 
     [(GlobalValue name) (Seq (Assign (Var x) (GlobalValue name)) cont)]
     [(Allocate len type) (Seq (Assign (Var x) (Allocate len type)) cont)]
@@ -756,23 +724,28 @@
      
     [else (error "explicate_assign unhandled" e)]))
 
-;; explicate-control : LAlloc^mon -> CTup
+(define (explicate-def d)
+  (match d
+    [(Def name params ret-type info body)
+     (set! basic-blocks (make-hash))     
+     (define start-tail (explicate_tail body))
+     (define start-label (string->symbol (format "~a_start" name)))     
+     (define blocks
+       (cons (cons start-label start-tail)
+             (hash->list basic-blocks)))             
+     (Def name params ret-type info blocks)]))
+
+;; explicate-control : LmonRef -> CFun
 (define (explicate-control p)
   (match p
-    [(Program info e)
-     (set! basic-blocks (make-hash))
-     (define start-tail (explicate_tail e))
-     (define blocks
-       (cons (cons 'start start-tail)
-             (hash->list basic-blocks)))
-     (CProgram info blocks)]))
+    [(ProgramDefs info defs)
+     (ProgramDefs info (map explicate-def defs))]))
 
 ;;;;;;;;;;;;;;;;;;;;;;
 
 
 
 ;;; select start
-
 
 (define (align16 n)
   (if (zero? (modulo n 16)) n (+ n 8)))
@@ -782,18 +755,15 @@
     [(Var y) y]
     [else #f]))
 
-
 (define (compute-tag type)
   (match type
     [`(Vector ,ts ...)
      (define len (length ts))
-     ;; Build the pointer mask (Bits 7-63). 1 means pointer, 0 means raw data.
      (define ptr-mask
        (for/fold ([mask 0]) ([t ts] [i (in-naturals)])
          (match t
            [`(Vector ,_ ...) (bitwise-ior mask (arithmetic-shift 1 i))]
            [_ mask])))
-     ;; Combine: Bit 0 is 1 (forwarding status), Bits 1-6 are length, Bits 7-63 are mask
      (bitwise-ior 1 
                   (arithmetic-shift len 1) 
                   (arithmetic-shift ptr-mask 7))]
@@ -810,6 +780,23 @@
 
 (define (select-stmt s)
   (match s
+
+    [(Assign (Var x) (FunRef f n))
+     (list (Instr 'leaq (list (Global f) (Var x))))]
+    [(Assign (Var x) (Call f args))
+     (append
+      (for/list ([arg args] [r arg-registers])
+        (Instr 'movq (list (select-arg arg) (Reg r))))
+      (list (IndirectCallq (select-arg f) (length args))
+            (Instr 'movq (list (Reg 'rax) (Var x)))))]
+            
+    [(Call f args)
+     (append
+      (for/list ([arg args] [r arg-registers])
+        (Instr 'movq (list (select-arg arg) (Reg r))))
+      (list (IndirectCallq (select-arg f) (length args))))]
+
+
     [(Assign (Var x) (GlobalValue label))
      (list (Instr 'movq (list (Global label) (Var x))))]
   
@@ -883,39 +870,48 @@
     [(Assign (Var x) e)
      (list (Instr 'movq (list (select-arg e) (Var x))))]))
 
-(define (select-tail t)
+(define (select-tail t concl-label)
   (match t
+
+    [(TailCall f args)
+     (append
+      (for/list ([arg args] [r arg-registers])
+        (Instr 'movq (list (select-arg arg) (Reg r))))
+      (list (TailJmp (select-arg f) (length args))))]
+      
+    [(Return (FunRef f n))
+     (list (Instr 'leaq (list (Global f) (Reg 'rax)))
+           (Jmp concl-label))]
 
     [(Return (GlobalValue label))
      (list (Instr 'movq (list (Global label) (Reg 'rax)))
-           (Jmp 'conclusion))]
+           (Jmp concl-label))]
 
     [(Return (Allocate len type))
      (let ([tag (compute-tag type)])
        (list (Instr 'movq (list (Global 'free_ptr) (Reg 'r11))) 
              (Instr 'addq (list (Imm (* 8 (+ len 1))) (Global 'free_ptr)))
              (Instr 'movq (list (Imm tag) (Deref 'r11 0)))
-             (Instr 'movq (list (Reg 'r11) (Reg 'rax))) ;; Move the pointer to the return register
-             (Jmp 'conclusion)))]
+             (Instr 'movq (list (Reg 'r11) (Reg 'rax)))
+             (Jmp concl-label)))]
 
     [(Return (Prim 'vector-ref (list tup (Int n))))
      (list (Instr 'movq (list (select-arg tup) (Reg 'r11)))
            (Instr 'movq (list (Deref 'r11 (* 8 (+ n 1))) (Reg 'rax)))
-           (Jmp 'conclusion))]
+           (Jmp concl-label))]
 
     [(Return (Prim 'vector-set! (list tup (Int n) rhs)))
      (list (Instr 'movq (list (select-arg tup) (Reg 'r11)))
            (Instr 'movq (list (select-arg rhs) (Deref 'r11 (* 8 (+ n 1)))))
-           (Instr 'movq (list (Imm 0) (Reg 'rax))) ;; Returns Void (0)
-           (Jmp 'conclusion))]
+           (Instr 'movq (list (Imm 0) (Reg 'rax)))
+           (Jmp concl-label))]
 
     [(Return (Prim 'vector-length (list tup)))
      (list (Instr 'movq (list (select-arg tup) (Reg 'r11)))
            (Instr 'movq (list (Deref 'r11 0) (Reg 'rax)))
            (Instr 'sarq (list (Imm 1) (Reg 'rax)))
            (Instr 'andq (list (Imm 63) (Reg 'rax)))
-           (Jmp 'conclusion))]
-
+           (Jmp concl-label))]
     [(Goto label) (list (Jmp label))]
 
     [(IfStmt (Prim (and op (or 'eq? '< '<= '> '>=)) (list a1 a2)) (Goto thn) (Goto els))
@@ -926,46 +922,65 @@
 
     [(Return (Var x))
      (list (Instr 'movq (list (Var x) (Reg 'rax)))
-           (Jmp 'conclusion))]
+           (Jmp concl-label))]
     [(Return (Int n))
      (list (Instr 'movq (list (Imm n) (Reg 'rax)))
-           (Jmp 'conclusion))]
+           (Jmp concl-label))]
     [(Return (Bool b))
      (list (Instr 'movq (list (select-arg (Bool b)) (Reg 'rax)))
-           (Jmp 'conclusion))]
-
+           (Jmp concl-label))]
     [(Return (Void))
         (list (Instr 'movq (list (Imm 0) (Reg 'rax)))
-              (Jmp 'conclusion))]
-
-
+              (Jmp concl-label))]
     [(Return (Prim '+ (list a1 a2)))
      (list (Instr 'movq (list (select-arg a1) (Reg 'rax)))
            (Instr 'addq (list (select-arg a2) (Reg 'rax)))
-           (Jmp 'conclusion))]
+           (Jmp concl-label))]
     [(Return (Prim '- (list a)))
      (list (Instr 'movq (list (select-arg a) (Reg 'rax)))
            (Instr 'negq (list (Reg 'rax)))
-           (Jmp 'conclusion))]
+           (Jmp concl-label))]
     [(Return (Prim '- (list a1 a2)))
      (list (Instr 'movq (list (select-arg a1) (Reg 'rax)))
            (Instr 'subq (list (select-arg a2) (Reg 'rax)))
-           (Jmp 'conclusion))]
+           (Jmp concl-label))]
     [(Return (Prim 'read '()))
      (list (Callq 'read_int 0)
-           (Jmp 'conclusion))]
+           (Jmp concl-label))]
     [(Seq s tail)
      (append (select-stmt s)
-             (select-tail tail))]))
+             (select-tail tail concl-label))]))
 
-;; select-instructions : Cwhile -> x86while
+(define (select-def d)
+  (match d
+    [(Def name params ret-type info blocks)
+     (define concl-label (string->symbol (format "~a_conclusion" name)))
+     (define start-label (string->symbol (format "~a_start" name)))
+     (define param-moves
+       (for/list ([p params] [r arg-registers])
+         (match p
+           [`(,x : ,t)
+            (Instr 'movq (list (Reg r) (Var x)))])))
+
+     (define new-blocks
+       (for/list ([b blocks])
+         (match b
+           [(cons label tail)
+            (define instrs (select-tail tail concl-label))
+            (define final-instrs
+              (if (eq? label start-label)
+                  (append param-moves instrs)
+                  instrs))
+            (cons label (Block '() final-instrs))])))
+     (define new-info (dict-set info 'num-params (length params)))
+     (Def name '() ret-type new-info new-blocks)]))
+
+;; select-instructions : CFun -> x86Def_callq*
 (define (select-instructions p)
   (match p
-    [(CProgram info blocks)
-     (define new-info (dict-set info 'num-root-spills 0))
-     (X86Program new-info
-      (for/list ([b blocks])
-        (cons (car b) (Block '() (select-tail (cdr b))))))]))
+    [(ProgramDefs info defs)
+     (X86ProgramDefs info (map select-def defs))]))
+
 
 ;;; select end
 
@@ -976,6 +991,8 @@
   (match a
     [(Var x) (set (Var x))]
     [(Reg r) (set (Reg r))]
+
+    [(Deref r _) (set (Reg r))]
     [(ByteReg r)
      (set (Reg (match r
                  [(or 'ah 'al) 'rax]
@@ -983,7 +1000,6 @@
                  [(or 'ch 'cl) 'rcx]
                  [(or 'dh 'dl) 'rdx])))]
     [else (set)]))
-
 
 (define caller-saved-regs
   (set (Reg 'rax) (Reg 'rcx) (Reg 'rdx) (Reg 'rsi)
@@ -995,7 +1011,6 @@
 (define (call-arg-regs arity)
   (let loop ([i arity] [acc (set)])
     (if (<= i 0) acc
-      ;; else :
       (loop (sub1 i) (set-union acc (set (list-ref arg-regs (sub1 i))))))))
 
 (define (instr-R instr)
@@ -1011,8 +1026,16 @@
        ['xorq (set-union (arg-loc (first args)) (arg-loc (second args)))]
        ['set (set)]
        ['movzbq (arg-loc (first args))]
+       ['leaq (arg-loc (first args))]
+       ['sarq (set-union (arg-loc (first args)) (arg-loc (second args)))]
+       ['andq (set-union (arg-loc (first args)) (arg-loc (second args)))]
        [else (set)])]
-    [(Callq _ arity) (call-arg-regs arity)]
+    [(Callq _ arity) (call-arg-regs arity)]    
+    [(IndirectCallq target arity)
+     (set-union (arg-loc target) (call-arg-regs arity))]
+    [(TailJmp target arity)
+     (set-union (arg-loc target) (call-arg-regs arity))]
+     
     [(Jmp _) (set)]
     [(JmpIf _ _) (set)]
     [(Retq) (set)]
@@ -1030,13 +1053,21 @@
        ['xorq (arg-loc (second args))]
        ['set (arg-loc (second args))] 
        ['movzbq (arg-loc (second args))]
+
+       ['leaq (arg-loc (second args))]
+
+       ['sarq (arg-loc (second args))]
+       ['andq (arg-loc (second args))]
        [else (set)])]
+
     [(Callq _ _) caller-saved-regs]
+    [(IndirectCallq _ _) caller-saved-regs]
+    [(TailJmp _ _) (set)] 
+    
     [(Jmp _) (set)]
     [(JmpIf _ _) (set)]
     [(Retq) (set)]
     [else (set)]))
-
 
 (define (analyze-block instrs live-after)
   (let loop ([rev (reverse instrs)]
@@ -1055,18 +1086,6 @@
              (define w (instr-W instr))
              (define nxt (set-union r (set-subtract cur w)))
              (loop (cdr rev) nxt (cons cur acc))])))))
-
-
-(define (live-after-list instrs)
-  (let loop ([rev (reverse instrs)] [cur (set (Reg 'rax) (Reg 'rsp))] [acc '()])
-    (if (null? rev) acc
-        ;; else :
-        (let* ([instr (car rev)]
-               [r (instr-R instr)]
-               [w (instr-W instr)]
-               [nxt (set-union r (set-subtract cur w))])
-          (loop (cdr rev) nxt (cons cur acc))))))
-
 
 (define (analyze_dataflow G transfer bottom join)
   (define initial-state
@@ -1096,14 +1115,16 @@
                       (hash-set state u new-out))))))))
 
 
-(define (uncover_live p)
-  (match p
-    [(X86Program info blocks)
+(define (uncover-live-def d)
+  (match d
+    [(Def name params ret-type info blocks)
+     (define concl-label (string->symbol (format "~a_conclusion" name)))
      (define cfg (multigraph (make-hash)))
 
      (for ([b blocks])
        (add-vertex! cfg (car b)))
-     (add-vertex! cfg 'conclusion) 
+     (add-vertex! cfg concl-label) 
+     
      (for ([b blocks])
        (define u (car b))
        (match (cdr b)
@@ -1118,7 +1139,7 @@
      (define new-blocks-alist (make-hash))
 
      (define (transfer label live-after)
-       (if (eq? label 'conclusion)
+       (if (eq? label concl-label)
            (set (Reg 'rax) (Reg 'rsp))
 
            (match (dict-ref blocks label #f)
@@ -1130,27 +1151,35 @@
               new-live-before]
              [#f (set)])))
 
-     (analyze_dataflow tcfg transfer (set) set-union)
-
-     (define new-blocks
+     (analyze_dataflow tcfg transfer (set) set-union)     
+     (define final-blocks
        (for/list ([b blocks])
-         (cons (car b) (hash-ref new-blocks-alist (car b)))))
+         (define label (car b))
+         (cons label (hash-ref new-blocks-alist label))))
+         
+     (Def name params ret-type info final-blocks)]))
 
-     (X86Program info new-blocks)]))
-
-(define (build-interference p)
+(define (uncover_live p)
   (match p
-    [(X86Program info blocks)
+    [(X86ProgramDefs info defs)
+     (X86ProgramDefs info (map uncover-live-def defs))]))
+
+
+;;;;;;;;;;;;;;;;;;;;;;
+
+
+(define (build-interference-def d)
+  (match d
+    [(Def name params ret-type info blocks)
      (define G (undirected-graph '()))
      (define locals-types (dict-ref info 'locals-types '()))
-      (define (is-tuple-type? var)
-        (match var
-          [(Var x)
+     (define (is-tuple-type? var)
+       (match var
+         [(Var x)
           (match (dict-ref locals-types x #f)
             [(cons 'Vector _) #t]
             [_ #f])]
-          [_ #f]))
-
+         [_ #f]))
      (for ([r '(rax rcx rdx rsi rdi r8 r9 r10 r11 rbx r12 r13 r14 r15 rbp rsp)])
        (add-vertex! G (Reg r)))
 
@@ -1173,11 +1202,11 @@
                                (set-member? (arg-loc s) v))
                      (add-edge! G d-loc v))))]
 
-              [(Callq _ _)
+              [(or (Callq _ _) (IndirectCallq _ _))
                (for ([v live-set])
                  (when (is-tuple-type? v)
                    (for ([r '(rbx r12 r13 r14)])
-                     (add-edge! G v (Reg r)))))
+                     (add-edge! G v (Reg r)))))                    
                (for ([d-loc (instr-W inst)])
                  (for ([v live-set])
                    (unless (equal? v d-loc)
@@ -1189,144 +1218,16 @@
                    (unless (equal? v d-loc)
                      (add-edge! G d-loc v))))]))]))
                      
-     (X86Program (dict-set info 'conflicts G) blocks)]))
+     (define new-info (dict-set info 'conflicts G))
+     (Def name params ret-type new-info blocks)]))
+
+;; build-interference : x86Def_callq* -> x86Def_callq*
+(define (build-interference p)
+  (match p
+    [(X86ProgramDefs info defs)
+     (X86ProgramDefs info (map build-interference-def defs))]))
 
 ;;; now need to cdo graph coloring, greedy max saturation first algorithm
-
-(define (color->location c)
-  (cond
-    [(<= 0 c 10)
-     (Reg (match c
-            [0 'rcx] [1 'rdx] [2 'rsi] [3 'rdi] [4 'r8] [5 'r9] 
-            [6 'r10] [7 'rbx] [8 'r12] [9 'r13] [10 'r14]))]
-    [(>= c 11)
-     (let ([extra (* -8 (- c 10))]) ;; 11 -> -8, 12 -> -16, ...
-       (Deref 'rbp extra))]
-    [else
-     (Reg (match c [-1 'rax] [-2 'rsp] [-3 'rbp] [-4 'r11] [-5 'r15]))]))
-
-(define (convert-arg-color a colors)
-  (match a
-    [(Var x) (color->location (hash-ref colors a))]
-    [else a]))
-
-(define (convert-instr-color i colors)
-  (match i
-    [(Instr op args)
-     (Instr op (map (lambda (a) (convert-arg-color a colors)) args))]
-    [else i]))
-
-(define (apply-colors info blocks colors locals-types)
-  (define (is-tuple-type? var)
-    (match var
-      [(Var x)
-      (match (dict-ref locals-types x #f)
-        [(cons 'Vector _) #t]
-        [_ #f])]
-      [_ #f]))
-
-  (define (convert-arg-color a)
-    (match a
-      [(Var x)
-       (define c (hash-ref colors a))
-       (cond
-         [(<= 0 c 10)
-          (Reg (match c
-                 [0 'rcx] [1 'rdx] [2 'rsi] [3 'rdi] [4 'r8] [5 'r9] 
-                 [6 'r10] [7 'rbx] [8 'r12] [9 'r13] [10 'r14]))]
-         [(>= c 11)
-          (if (is-tuple-type? a)
-              (let ([offset (* -8 (- c 10))])
-                (Deref 'r15 offset))
-              (let ([extra (* -8 (- c 10))])
-                (Deref 'rbp extra)))]
-         [else
-          (Reg (match c [-1 'rax] [-2 'rsp] [-3 'rbp] [-4 'r11] [-5 'r15]))])]
-      [else a]))
-
-  ;; Count how many variables went to each stack
-  (define max-color-regular -1)
-  (define max-color-root -1)
-  (for ([(v c) (in-hash colors)])
-    (when (>= c 11)
-      (if (is-tuple-type? v)
-          (set! max-color-root (max max-color-root c))
-          (set! max-color-regular (max max-color-regular c)))))
-
-  (define root-spills (if (>= max-color-root 11) (+ 1 (- max-color-root 11)) 0))
-  (define regular-spills (if (>= max-color-regular 11) (+ 1 (- max-color-regular 11)) 0))
-  
-  (define stack-space (align16 (* 8 regular-spills)))
-  (define new-info (dict-set* info 
-                              'stack-space stack-space
-                              'num-root-spills root-spills))
-                              
-  (define new-blocks
-    (for/list ([b blocks])
-      (match b
-        [(cons label (Block binfo instrs))
-         (define new-instrs
-           (map (lambda (i)
-                  (match i
-                    [(Instr op args)
-                     (Instr op (map convert-arg-color args))]
-                    [else i]))
-                instrs))
-         (cons label (Block binfo new-instrs))])))
-         
-  (X86Program new-info new-blocks))
-
-;; allocate-registers
-(define (allocate-registers p)
-  (match p
-    [(X86Program info blocks)
-     (define G (dict-ref info 'conflicts))
-     (define initial-saturation (make-hash))
-     (define initial-colors (make-hash))
-     (define locals-types (dict-ref info 'locals-types '()))
-
-     (define (reg->color r)
-       (match r
-         ['rcx 0] ['rdx 1] ['rsi 2] ['rdi 3] ['r8 4] ['r9 5] 
-         ['r10 6] ['rbx 7] ['r12 8] ['r13 9] ['r14 10]
-         ['rax -1] ['rsp -2] ['rbp -3] ['r11 -4] ['r15 -5]
-         [else (error "Unknown register" r)]))
-         
-     ;; mark which are registers
-     (for ([u (get-vertices G)])
-       (match u
-         [(Reg r) 
-          (define c (reg->color r))
-          (hash-set! initial-colors u c)
-          (for ([v (get-neighbors G u)])
-             (define s (hash-ref initial-saturation v (set)))
-             (hash-set! initial-saturation v (set-add s c)))]
-         [else (void)]))
-
-     (define (get-worklist current-colors)
-       (list->set (filter (lambda (v) (not (hash-has-key? current-colors v))) (get-vertices G))))
-
-     (let loop ([W (get-worklist initial-colors)]
-                [saturation initial-saturation]
-                [colors initial-colors])
-       (if (set-empty? W)
-           (let* ([used-callee-vals (filter (lambda (c) (or (<= 7 c 10) (= c -5))) (hash-values colors))]
-                  [used-callee-regs (for/set ([c used-callee-vals])
-                                      (match c 
-                                        [7 'rbx] [8 'r12] [9 'r13] [10 'r14] [-5 'r15]))]
-                  [new-info (dict-set info 'used-callee used-callee-regs)])
-             (apply-colors new-info blocks colors locals-types))
-
-           ;; else :
-           (let* ([u (pick-max-saturation W saturation)]
-                  [unavailable-colors (hash-ref saturation u (set))]
-                  [c (find-mex unavailable-colors)])
-             (hash-set! colors u c)            
-             (for ([v (get-neighbors G u)])
-               (when (set-member? W v)
-                 (define s (hash-ref saturation v (set)))
-                 (hash-set! saturation v (set-add s c))))
-             (loop (set-remove W u) saturation colors))))]))
 
 (define (pick-max-saturation W saturation)
   (define (get-sat v) (set-count (hash-ref saturation v (set))))
@@ -1344,8 +1245,127 @@
   (let loop ([c 0])
     (if (set-member? s c)
         (loop (add1 c))
-        ;; else :
-        c )))
+        c)))
+
+(define (apply-colors d colors)
+  (match d
+    [(Def name params ret-type info blocks)
+     (define locals-types (dict-ref info 'locals-types '()))
+     
+     (define (is-tuple-type? var)
+       (match var
+         [(Var x)
+          (match (dict-ref locals-types x #f)
+            [(cons 'Vector _) #t]
+            [_ #f])]
+         [_ #f]))
+
+     (define (convert-arg-color a)
+       (match a
+         [(Var x)
+          (define c (hash-ref colors a))
+          (cond
+            [(<= 0 c 10)
+             (Reg (match c
+                    [0 'rcx] [1 'rdx] [2 'rsi] [3 'rdi] [4 'r8] [5 'r9] 
+                    [6 'r10] [7 'rbx] [8 'r12] [9 'r13] [10 'r14]))]
+            [(>= c 11)
+             (if (is-tuple-type? a)
+                 (let ([offset (* -8 (- c 10))]) (Deref 'r15 offset))
+                 (let ([extra (* -8 (- c 10))]) (Deref 'rbp extra)))]
+            [else
+             (Reg (match c [-1 'rax] [-2 'rsp] [-3 'rbp] [-4 'r11] [-5 'r15]))])]
+         [else a]))
+
+     ;; Count spills
+     (define max-color-regular -1)
+     (define max-color-root -1)
+     (for ([(v c) (in-hash colors)])
+       (when (>= c 11)
+         (if (is-tuple-type? v)
+             (set! max-color-root (max max-color-root c))
+             (set! max-color-regular (max max-color-regular c)))))
+
+     (define root-spills (if (>= max-color-root 11) (+ 1 (- max-color-root 11)) 0))
+     (define regular-spills (if (>= max-color-regular 11) (+ 1 (- max-color-regular 11)) 0))
+     (define stack-space (align16 (* 8 regular-spills)))
+
+
+      (define used-callee-vals (filter (lambda (c) (<= 7 c 10)) (hash-values colors)))
+      (define used-callee-regs (for/set ([c used-callee-vals])
+                                (match c 
+                                  [7 'rbx] [8 'r12] [9 'r13] [10 'r14])))
+
+     (define new-info (dict-set* info 
+                                 'stack-space stack-space
+                                 'num-root-spills root-spills
+                                 'used-callee used-callee-regs))
+                                 
+     (define new-blocks
+       (for/list ([b blocks])
+         (match b
+           [(cons label (Block binfo instrs))
+            (define new-instrs
+              (map (lambda (i)
+                     (match i
+                       [(Instr op args)
+                        (Instr op (map convert-arg-color args))]
+                       [(IndirectCallq target arity)
+                        (IndirectCallq (convert-arg-color target) arity)]
+                       [(TailJmp target arity)
+                        (TailJmp (convert-arg-color target) arity)]
+                       [else i]))
+                   instrs))
+            (cons label (Block binfo new-instrs))])))            
+     (Def name params ret-type new-info new-blocks)]))
+
+(define (allocate-def d)
+  (match d
+    [(Def name params ret-type info blocks)
+     (define G (dict-ref info 'conflicts))
+     (define initial-saturation (make-hash))
+     (define initial-colors (make-hash))
+
+     (define (reg->color r)
+       (match r
+         ['rcx 0] ['rdx 1] ['rsi 2] ['rdi 3] ['r8 4] ['r9 5] 
+         ['r10 6] ['rbx 7] ['r12 8] ['r13 9] ['r14 10]
+         ['rax -1] ['rsp -2] ['rbp -3] ['r11 -4] ['r15 -5]
+         [else (error "Unknown register" r)]))
+         
+     (for ([u (get-vertices G)])
+       (match u
+         [(Reg r) 
+          (define c (reg->color r))
+          (hash-set! initial-colors u c)
+          (for ([v (get-neighbors G u)])
+             (define s (hash-ref initial-saturation v (set)))
+             (hash-set! initial-saturation v (set-add s c)))]
+         [else (void)]))
+
+     (define (get-worklist current-colors)
+       (list->set (filter (lambda (v) (not (hash-has-key? current-colors v))) (get-vertices G))))
+
+     (let loop ([W (get-worklist initial-colors)]
+                [saturation initial-saturation]
+                [colors initial-colors])
+       (if (set-empty? W)
+           (apply-colors d colors)
+           ;; else :
+           (let* ([u (pick-max-saturation W saturation)]
+                  [unavailable-colors (hash-ref saturation u (set))]
+                  [c (find-mex unavailable-colors)])
+             (hash-set! colors u c)            
+             (for ([v (get-neighbors G u)])
+               (when (set-member? W v)
+                 (define s (hash-ref saturation v (set)))
+                 (hash-set! saturation v (set-add s c))))
+             (loop (set-remove W u) saturation colors))))]))
+
+(define (allocate-registers p)
+  (match p
+    [(X86ProgramDefs info defs)
+     (X86ProgramDefs info (map allocate-def defs))]))
 
 
 
@@ -1363,6 +1383,10 @@
       (let ([a1 (first args)]
             [a2 (second args)])
         (cond
+          [(and (eq? op 'leaq) (not (Reg? a2)))
+           (list (Instr 'leaq (list a1 (Reg 'rax)))
+                 (Instr 'movq (list (Reg 'rax) a2)))]
+
           [(and (eq? op 'movzbq) (Deref? a2))
            (list (Instr 'movzbq (list a1 (Reg 'rax)))
                  (Instr 'movq (list (Reg 'rax) a2)))]
@@ -1381,12 +1405,23 @@
 
           [(big-imm? a2)
            (list (Instr 'movq (list a2 (Reg 'rax)))
-                 (Instr op (list a1 (Reg 'rax))))]
+                 (Instr op (list a1 (Reg 'rax))))]                 
           [else (list (Instr op args))]))))
 
 (define (patch-instr instr)
   (match instr
     [(Callq l n) (list (Callq l n))]
+    
+    [(IndirectCallq t n) (list (IndirectCallq t n))]
+
+    [(TailJmp t n)
+     (if (equal? t (Reg 'rax))
+         (list (TailJmp t n))
+         (list (if (Global? t)
+                   (Instr 'leaq (list t (Reg 'rax)))
+                   (Instr 'movq (list t (Reg 'rax))))
+               (TailJmp (Reg 'rax) n)))]
+               
     [(Jmp l) (list (Jmp l))]
     [(JmpIf cc l) (list (JmpIf cc l))]
     [(Retq) (list (Retq))]
@@ -1405,63 +1440,93 @@
                   (loop (append acc (patch-instr (car instrs)))
                         (cdr instrs)))))]))
 
-;; patch-instructions : x86var -> x86int
+(define (patch-def d)
+  (match d
+    [(Def name params ret-type info blocks)
+     (define new-blocks
+       (for/list ([b blocks])
+         (cons (car b) (patch-block (cdr b)))))
+     (Def name params ret-type info new-blocks)]))
+
+;; patch-instructions : x86Def_callq* -> x86Def_callq*
 (define (patch-instructions p)
   (match p
-    [(X86Program info blocks)
-     (X86Program info
-       (for/list ([block-pair blocks])
-         (cons (car block-pair) (patch-block (cdr block-pair)))))]))
+    [(X86ProgramDefs info defs)
+     (X86ProgramDefs info (map patch-def defs))]))
 
 
-
-
+;;;;;;;;;;;;;;;
 (define (prelude-and-conclusion p)
   (match p
-    [(X86Program info blocks)
-     (define stack-space (dict-ref info 'stack-space 0))
-     (define callee-list (set->list (dict-ref info 'used-callee (set))))
-     (define callee-space (* 8 (length callee-list)))
-     (define total-size (align16 (+ stack-space callee-space)))
+    [(X86ProgramDefs info defs)
+     (define all-blocks
+       (apply append
+              (for/list ([d defs])
+                (match d
+                  [(Def name params ret-type d-info blocks)
+                   (define stack-space (dict-ref d-info 'stack-space 0))
+                   (define callee-list (set->list (dict-ref d-info 'used-callee (set))))
+                   (define callee-space (* 8 (length callee-list)))
+                   (define total-size (align16 (+ stack-space callee-space)))
 
-     (define root-spills (dict-ref info 'num-root-spills 0))
-     (define root-space (* 8 root-spills))
+                   (define root-spills (dict-ref d-info 'num-root-spills 0))
+                   (define root-space (* 8 root-spills))
 
-     (define prelude-instrs
-       (flatten
-        (list (Instr 'pushq (list (Reg 'rbp)))
-              (Instr 'movq  (list (Reg 'rsp) (Reg 'rbp)))
-              (Instr 'subq  (list (Imm total-size) (Reg 'rsp)))
-              (for/list ([r callee-list]
-                         [i (in-naturals)])
-                (let ([offset (+ stack-space (* 8 i) 8)]) 
-                  (Instr 'movq (list (Reg r) (Deref 'rbp (- offset))))))
-              (Instr 'movq (list (Imm 65536) (Reg 'rdi)))
-              (Instr 'movq (list (Imm 65536) (Reg 'rsi)))
-              (Callq 'initialize 2)
+                   (define prelude-label name) 
+                   (define start-label (string->symbol (format "~a_start" name)))
+                   (define conc-label (string->symbol (format "~a_conclusion" name)))
 
-              (Instr 'movq (list (Global 'rootstack_begin) (Reg 'r15)))
+                   (define main-init
+                     (if (eq? name 'main)
+                         (list (Instr 'movq (list (Imm 65536) (Reg 'rdi)))
+                               (Instr 'movq (list (Imm 65536) (Reg 'rsi)))
+                               (Callq 'initialize 2)
+                               (Instr 'movq (list (Global 'rootstack_begin) (Reg 'r15))))
+                         '()))
 
-              (for/list ([i (in-range root-spills)])
-                (Instr 'movq (list (Imm 0) (Deref 'r15 (* 8 i)))))
+                   (define pop-frame-instrs
+                     (flatten
+                      (list (Instr 'subq (list (Imm root-space) (Reg 'r15)))
+                            (for/list ([r callee-list] [i (in-naturals)])
+                              (let ([offset (+ stack-space (* 8 i) 8)])
+                                (Instr 'movq (list (Deref 'rbp (- offset)) (Reg r)))))
+                            (Instr 'addq (list (Imm total-size) (Reg 'rsp)))
+                            (Instr 'popq (list (Reg 'rbp))))))
 
-              (Instr 'addq (list (Imm root-space) (Reg 'r15)))
-              (Jmp 'start))))
+                   (define prelude-instrs
+                     (flatten
+                      (list (Instr 'pushq (list (Reg 'rbp)))
+                            (Instr 'movq  (list (Reg 'rsp) (Reg 'rbp)))
+                            (Instr 'subq  (list (Imm total-size) (Reg 'rsp)))
+                            (for/list ([r callee-list] [i (in-naturals)])
+                              (let ([offset (+ stack-space (* 8 i) 8)])
+                                (Instr 'movq (list (Reg r) (Deref 'rbp (- offset))))))                            
+                            main-init 
+                            (for/list ([i (in-range root-spills)])
+                              (Instr 'movq (list (Imm 0) (Deref 'r15 (* 8 i)))))
+                            (Instr 'addq (list (Imm root-space) (Reg 'r15)))
+                            (Jmp start-label))))
 
-     (define conclusion-instrs
-       (flatten
-        (list 
-         (Instr 'subq (list (Imm root-space) (Reg 'r15)))
-         (for/list ([r callee-list]
-                    [i (in-naturals)])
-           (let ([offset (+ stack-space (* 8 i) 8)])
-             (Instr 'movq (list (Deref 'rbp (- offset)) (Reg r)))))
-         (Instr 'addq (list (Imm total-size) (Reg 'rsp)))
-         (Instr 'popq (list (Reg 'rbp)))
-         (Retq))))
-     (define main-block (cons 'main (Block '() prelude-instrs)))
-     (define conc-block (cons 'conclusion (Block '() conclusion-instrs)))
-     (X86Program info (cons main-block (append blocks (list conc-block))))]))
+                   (define conclusion-instrs
+                     (append pop-frame-instrs (list (Retq))))
+
+                   (define patched-blocks
+                     (for/list ([b blocks])
+                       (match b
+                         [(cons label (Block binfo instrs))
+                          (define new-instrs
+                            (flatten
+                             (for/list ([inst instrs])
+                               (match inst
+                                 [(TailJmp t arity)
+                                  (append pop-frame-instrs (list (IndirectJmp t)))]
+                                 [else inst]))))
+                          (cons label (Block binfo new-instrs))])))
+
+                   (append (list (cons prelude-label (Block '() prelude-instrs)))
+                           patched-blocks
+                           (list (cons conc-label (Block '() conclusion-instrs))))]))))                   
+     (X86Program info all-blocks)]))
 
 
 
@@ -1479,25 +1544,11 @@
     ("has-type" ,type-check-Lfun-has-type ,#f ,#f)
     ("expose allocation" ,expose-allocation ,#f ,#f)
     ("remove complex opera*" ,remove-complex-opera* ,#f ,#f)
-    ;;; ("explicate control" ,explicate-control ,interp-Cvec ,type-check-Cvec)
-    ;;; ("select_instructions" ,select-instructions ,interp-pseudo-x86-2)
-    ;;; ("uncover_live" ,uncover_live ,interp-pseudo-x86-2)
-    ;;; ("build interference graph" ,build-interference ,interp-x86-2)
-    ;;; ("allocate registers" ,allocate-registers ,interp-x86-2)
-    ;;; ("patch instructions" ,patch-instructions ,interp-x86-2)
-    ;;; ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-2)
-
-    ;;; ("shrink" ,shrink ,interp-Lvec ,type-check-Lvec)
-    ;;; ("uniquify" ,uniquify ,interp-Lvec ,type-check-Lvec)
-    ;;; ("uncover-get!" ,uncover-get! ,interp-Lvec ,type-check-Lvec)
-    ;;; ("has-type" ,type-check-Lvec-has-type ,#f ,#f)
-    ;;; ("expose allocation" ,expose-allocation ,#f ,#f)
-    ;;; ("remove complex opera*" ,remove-complex-opera* ,#f ,#f)
-    ;;; ("explicate control" ,explicate-control ,interp-Cvec ,type-check-Cvec)
-    ;;; ("select_instructions" ,select-instructions ,interp-pseudo-x86-2)
-    ;;; ("uncover_live" ,uncover_live ,interp-pseudo-x86-2)
-    ;;; ("build interference graph" ,build-interference ,interp-x86-2)
-    ;;; ("allocate registers" ,allocate-registers ,interp-x86-2)
-    ;;; ("patch instructions" ,patch-instructions ,interp-x86-2)
-    ;;; ("prelude-and-conclusion" ,prelude-and-conclusion ,interp-x86-2)
+    ("explicate control" ,explicate-control ,interp-Cfun ,type-check-Cfun)
+    ("select_instructions" ,select-instructions ,interp-pseudo-x86-3)
+    ("uncover_live" ,uncover_live ,interp-pseudo-x86-3)
+    ("build interference graph" ,build-interference ,interp-x86-3)
+    ("allocate registers" ,allocate-registers ,interp-x86-3)
+    ("patch instructions" ,patch-instructions ,interp-x86-3)
+    ("prelude-and-conclusion" ,prelude-and-conclusion ,#f ,#f)
     ))
